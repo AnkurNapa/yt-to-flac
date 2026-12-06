@@ -1,0 +1,87 @@
+# YT to FLAC
+
+A small Mac app. Paste a YouTube link, get a FLAC file for your portable music player.
+
+![The YT to FLAC window](docs/screenshot.png)
+
+I was using [Stacher](https://stacher.io), a general video downloader, for exactly one job: turning a YouTube link into a FLAC I could copy onto my portable player. This app does that job and nothing else.
+
+## What it does
+
+- Paste a link and press Download. When you switch to the app, it picks up a YouTube link from the clipboard, so usually you only need to press Return.
+- It takes the best audio stream YouTube offers and saves it as FLAC, tagged with title, artist and date, with the thumbnail as cover art.
+- Files go to `~/Downloads` unless you pick another folder with Change in the window. The app remembers your choice.
+- Playlists save into their own folder, numbered so they play in order. For a video that sits inside a playlist, you choose: this video or the whole list. YouTube Mixes never end, so for those only the current video is saved.
+- Downloads run one at a time from a queue. Each row shows live progress and lets you cancel or try again.
+- A cancelled download leaves nothing behind. The work happens in a temp folder and only finished files move into yours.
+- Files are named by video title. Downloading the same video again replaces its file. Two different videos with the same title also share a name, so the newer one replaces the older.
+
+## A word on quality
+
+YouTube's best audio is Opus at about 160 kbps. FLAC stores that exactly, with no second round of loss, but it cannot put back what YouTube already threw away. The file reports 24-bit because that is what the decoder writes out. There is no extra detail in those bits.
+
+If you want true lossless, buy the track as a FLAC download from Bandcamp or Qobuz. Every tool that turns YouTube into FLAC hits the same ceiling, Stacher included.
+
+## Install
+
+You need macOS 14 or later, plus three command line tools: yt-dlp does the download, ffmpeg does the conversion and deno is the JavaScript runtime yt-dlp needs for YouTube.
+
+If Stacher is installed, the app uses Stacher's own copies of these tools from `~/.stacher` and you can skip this step. Otherwise:
+
+```
+brew install yt-dlp ffmpeg deno
+```
+
+### Download a release
+
+Releases carry a zipped app for Apple silicon Macs. On an Intel Mac, build from source instead.
+
+Unzip it and move it to Applications. It is signed ad hoc, not notarised, so macOS blocks it on first launch. Clear the quarantine flag once:
+
+```
+xattr -dr com.apple.quarantine "/Applications/YT to FLAC.app"
+```
+
+### Or build from source
+
+This needs Apple's Command Line Tools (`xcode-select --install`). Full Xcode is not required.
+
+```
+git clone https://github.com/AnkurNapa/yt-to-flac.git
+cd yt-to-flac
+./build.sh
+```
+
+That puts `YT to FLAC.app` in `/Applications`. Run `APP_DIR=~/Applications ./build.sh` to install it somewhere else.
+
+## Command line
+
+The app is a window over one script. From the cloned folder you can run it on its own:
+
+```
+./yt2flac.sh "https://www.youtube.com/watch?v=..."
+./yt2flac.sh --playlist "https://www.youtube.com/playlist?list=..."
+```
+
+With a release install, the script is at `/Applications/YT to FLAC.app/Contents/Resources/yt2flac.sh`. Set `YT2FLAC_DIR` to save somewhere other than `~/Downloads`.
+
+## When downloads start failing
+
+YouTube changes things now and then. Update yt-dlp before anything else. With Homebrew that is `brew upgrade yt-dlp`. If Stacher is installed, the app runs Stacher's copy, so update it from inside Stacher.
+
+## How it is put together
+
+| File | Job |
+|---|---|
+| `yt2flac.sh` | The actual work: yt-dlp with `-x --audio-format flac --embed-metadata --embed-thumbnail` |
+| `main.swift` | The SwiftUI window and queue. It runs the script and reads its progress lines |
+| `icon.swift` | Draws the app icon at build time |
+| `build.sh` | Compiles, runs a self test, signs the app ad hoc and swaps it in only if every step worked |
+
+## Use it fairly
+
+Only download what you have the right to keep. Your own uploads count. So does Creative Commons or public domain work, along with anything the rights holder lets you save. YouTube's terms restrict downloading. This tool does not break DRM and does not touch paid streaming services.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The tools it calls carry their own licences.
