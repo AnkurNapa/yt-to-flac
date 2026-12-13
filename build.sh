@@ -14,7 +14,8 @@ swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.
   -o "$tmp/Contents/MacOS/YTtoFLAC" main.swift player.swift
 "$tmp/Contents/MacOS/YTtoFLAC" --selftest
 
-swift icon.swift "$work/AppIcon.iconset"
+# A local-icon.jpg beside this script (git ignored) replaces the drawn icon on this Mac only.
+swift icon.swift "$work/AppIcon.iconset" ${~:-local-icon.jpg(N)}
 iconutil -c icns -o "$tmp/Contents/Resources/AppIcon.icns" "$work/AppIcon.iconset"
 cp yt2flac.sh "$tmp/Contents/Resources/"
 chmod +x "$tmp/Contents/Resources/yt2flac.sh"

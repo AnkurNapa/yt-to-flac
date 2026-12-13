@@ -1,4 +1,5 @@
-// Renders the app icon into an .iconset folder. Usage: swift icon.swift <out.iconset>
+// Renders the app icon into an .iconset folder. Usage: swift icon.swift <out.iconset> [photo]
+// With a photo, the icon is that photo on the same rounded tile instead of the drawing.
 // A small pocket music player on a midnight tile; its screen carries the warm download arrow.
 import AppKit
 
@@ -13,7 +14,41 @@ func circle(_ c: NSPoint, _ r: CGFloat) -> NSBezierPath {
     NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
 }
 
+let photo = CommandLine.arguments.count > 2 ? NSImage(contentsOfFile: CommandLine.arguments[2]) : nil
+
+/// The photo filling the macOS tile, with the same inset and shadow as the drawing.
+func renderPhoto(_ px: Int, _ image: NSImage) -> Data {
+    let s = CGFloat(px)
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
+                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                               colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSGraphicsContext.current?.imageInterpolation = .high
+    let inset = s * 0.1
+    let box = NSRect(x: inset, y: inset * 1.15, width: s - inset * 2, height: s - inset * 2)
+    let tile = NSBezierPath(roundedRect: box, xRadius: box.width * 0.225, yRadius: box.width * 0.225)
+    NSGraphicsContext.saveGraphicsState()
+    let shadow = NSShadow()
+    shadow.shadowColor = rgb(0, 0, 0, 0.35)
+    shadow.shadowBlurRadius = s * 0.025
+    shadow.shadowOffset = NSSize(width: 0, height: -s * 0.012)
+    shadow.set()
+    NSColor.white.setFill()
+    tile.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSGraphicsContext.saveGraphicsState()
+    tile.addClip()
+    let side = min(image.size.width, image.size.height)
+    let from = NSRect(x: (image.size.width - side) / 2, y: (image.size.height - side) / 2, width: side, height: side)
+    image.draw(in: box, from: from, operation: .sourceOver, fraction: 1)
+    NSGraphicsContext.restoreGraphicsState()
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])!
+}
+
 func render(_ px: Int) -> Data {
+    if let photo { return renderPhoto(px, photo) }
     let s = CGFloat(px)
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
