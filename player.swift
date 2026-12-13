@@ -55,15 +55,28 @@ enum M3U {
         return out
     }
 
-    /// Reads, changes and writes a playlist, keeping its line endings and byte order mark.
-    static func edit(_ url: URL, _ change: ([String]) -> [String]) throws {
-        let data = try Data(contentsOf: url)
+    /// Adds rel at the end, unless the playlist already has it. An empty playlist copies the style of sample.
+    static func appending(_ rel: String, to lines: [String], sample: String? = nil) -> [String] {
+        guard !lines.contains(where: { same($0, rel) }) else { return lines }
+        let like = lines.contains(where: isEntry) ? lines : (sample.map { [$0] } ?? [])
+        return lines + [entry(rel, like: like)]
+    }
+
+    static func decode(_ data: Data) -> (lines: [String], bom: Bool, crlf: Bool) {
         var text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
         let bom = text.hasPrefix("\u{FEFF}")
         if bom { text.removeFirst() }
         let crlf = text.contains("\r\n")
         var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         if lines.last == "" { lines.removeLast() }
+        return (lines, bom, crlf)
+    }
+
+    static func read(_ url: URL) -> [String] { (try? Data(contentsOf: url)).map { decode($0).lines } ?? [] }
+
+    /// Reads, changes and writes a playlist, keeping its line endings and byte order mark.
+    static func edit(_ url: URL, _ change: ([String]) -> [String]) throws {
+        let (lines, bom, crlf) = decode(try Data(contentsOf: url))
         let new = change(lines)
         guard new != lines else { return }
         let nl = crlf ? "\r\n" : "\n"
@@ -160,6 +173,8 @@ struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64 }
 struct PlayerFolder: Identifiable { let id: URL; let name: String; let songs: [Song] }
 struct PendingDelete { let song: Song; let folder: PlayerFolder }
 struct Drive: Identifiable, Hashable { let id: String; let name: String; let bytes: Int64 }
+/// An M3U file in Playlists/. entries are card paths such as "05 Pop/Song.flac"; sample is one raw line, for style.
+struct Playlist: Identifiable, Hashable { let id: URL; let name: String; let entries: [String]; let sample: String? }
 
 final class Player: ObservableObject {
     static let shared = Player()
@@ -174,10 +189,15 @@ final class Player: ObservableObject {
     @Published private(set) var freeBytes: Int64 = 0
     @Published private(set) var totalBytes: Int64 = 0
     @Published private(set) var drives: [Drive] = []   // every ejectable drive, for firmware
-    @Published var tab = "music"
+    @Published private(set) var playlists: [Playlist] = []
+    @Published var section: String? = "all"   // sidebar choice: all, folder:<name>, list:<path>, firmware
+    @Published var pendingPlaylistDelete: Playlist?
     @Published var message = ""
     @Published var busy = false
-    @Published var pendingDelete: PendingDelete?
+    @Published var pendingDelete: [PendingDelete] = []   // waiting for the user to confirm
+    @Published var search = ""
+    @Published var selectedSongs = Set<URL>()
+    @Published var songSort = [KeyPathComparator(\SongItem.title)]
     @Published var firmwareFile: URL?
     @Published var firmwareDrive = ""
     @Published var newestFirmware = ""   // "V5.0.0" once fetched
@@ -222,11 +242,13 @@ final class Player: ObservableObject {
         let root = self.root
         DispatchQueue.global(qos: .userInitiated).async {
             let scan = Player.scan(root)
+            let lists = scan == nil ? [] : Player.readPlaylists(root)
             let drives = Player.ejectableDrives()
             DispatchQueue.main.async {
                 guard self.root == root else { return }
                 self.isMounted = scan != nil
                 self.folders = scan?.folders ?? []
+                self.playlists = lists
                 self.freeBytes = scan?.free ?? 0
                 self.totalBytes = scan?.total ?? 0
                 self.drives = drives.filter { $0.id != root.path }
@@ -324,13 +346,16 @@ final class Player: ObservableObject {
         for list in playlists(root) { try? M3U.edit(list) { M3U.removing(rel, from: $0) } }
     }
 
-    func delete(_ p: PendingDelete) {
-        do {
-            try Player.delete(p.song.id, rel: p.folder.name + "/" + p.song.name, root: root)
-            message = "Deleted \(p.song.name)"
-        } catch {
-            message = "Could not delete \(p.song.name): \(error.localizedDescription)"
+    func delete(_ items: [PendingDelete]) {
+        var failed: [String] = []
+        for p in items {
+            do { try Player.delete(p.song.id, rel: p.folder.name + "/" + p.song.name, root: root) } catch {
+                failed.append("\(p.song.name): \(error.localizedDescription)")
+            }
         }
+        message = failed.isEmpty ? (items.count == 1 ? "Deleted \(items[0].song.name)" : "Deleted \(items.count) songs")
+                                 : "Could not delete " + failed.joined(separator: "; ")
+        selectedSongs = []
         refresh()
     }
 
@@ -404,202 +429,7 @@ final class Player: ObservableObject {
     }
 }
 
-/// Music, other files and free space on the card, like iTunes showed for an iPod.
-struct StorageBar: View {
-    let music: Int64, total: Int64, free: Int64
-
-    var body: some View {
-        let other = max(0, total - free - music)
-        VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { g in
-                HStack(spacing: 0) {
-                    Rectangle().fill(Color.orange).frame(width: width(music, g.size.width))
-                    Rectangle().fill(Color.purple.opacity(0.6)).frame(width: width(other, g.size.width))
-                    Rectangle().fill(Color.secondary.opacity(0.18))
-                }
-            }
-            .frame(height: 12)
-            .clipShape(Capsule())
-            HStack(spacing: 14) {
-                key(.orange, "Music", music)
-                key(.purple.opacity(0.6), "Other", other)
-                key(.secondary.opacity(0.3), "Free", free)
-                Spacer()
-                Text("\(bytes(total)) card").foregroundStyle(.secondary)
-            }
-            .font(.caption)
-        }
-    }
-
-    private func width(_ part: Int64, _ full: CGFloat) -> CGFloat {
-        total > 0 ? full * CGFloat(Double(part) / Double(total)) : 0
-    }
-
-    private func key(_ color: Color, _ name: String, _ n: Int64) -> some View {
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            Text(name)
-            Text(bytes(n)).foregroundStyle(.secondary).monospacedDigit()
-        }
-    }
-}
-
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
-
-// MARK: - The Echo Mini window
-
-struct PlayerView: View {
-    @ObservedObject var player = Player.shared
-
-    var body: some View {
-        VStack(spacing: 0) {
-            top
-            Divider()
-            if player.tab == "music" { music } else { firmware }
-            Divider()
-            bottom
-        }
-        .frame(minWidth: 600, minHeight: 540)
-        .onAppear { player.refresh() }
-        .alert("Delete this song from the player?",
-               isPresented: Binding(get: { player.pendingDelete != nil }, set: { if !$0 { player.pendingDelete = nil } }),
-               presenting: player.pendingDelete) { p in
-            Button("Delete", role: .destructive) { player.delete(p) }
-            Button("Cancel", role: .cancel) {}
-        } message: { p in
-            Text("\(p.song.name) is removed from the card and from its playlists. This cannot be undone.")
-        }
-    }
-
-    private var top: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "sdcard").font(.title).foregroundStyle(player.isMounted ? Color.accentColor : .secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Echo Mini").font(.headline)
-                Text(cardLine).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Picker("", selection: $player.tab) {
-                Text("Music").tag("music")
-                Text("Firmware").tag("firmware")
-            }
-            .pickerStyle(.segmented).labelsHidden().fixedSize()
-            Button { player.refresh() } label: { Image(systemName: "arrow.clockwise") }.help("Look again")
-        }
-        .padding(16)
-    }
-
-    private var cardLine: String {
-        guard player.isMounted else { return "Music card not plugged in (looking for \(prettyPath(player.path)))" }
-        let songs = player.folders.reduce(0) { $0 + $1.songs.count }
-        return "\(songs) songs · \(bytes(player.freeBytes)) free of \(bytes(player.totalBytes))"
-    }
-
-    @ViewBuilder private var music: some View {
-        if player.isMounted {
-            StorageBar(music: player.musicBytes, total: player.totalBytes, free: player.freeBytes)
-                .padding(.horizontal, 16).padding(.vertical, 12)
-            Divider()
-            List {
-                ForEach(player.folders) { f in
-                    Section("\(f.name) · \(f.songs.count)") {
-                        ForEach(f.songs) { s in
-                            HStack {
-                                Image(systemName: "music.note").foregroundStyle(.secondary)
-                                Text(s.name).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                Text(bytes(s.bytes)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                                Button { player.pendingDelete = PendingDelete(song: s, folder: f) } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary).help("Delete from the player")
-                            }
-                        }
-                    }
-                }
-            }
-            .listStyle(.inset)
-        } else {
-            ContentUnavailableView {
-                Label("Plug in the music card", systemImage: "sdcard")
-            } description: {
-                Text("Connect the Echo Mini with its SD card in, or choose the card if it has another name.")
-            } actions: {
-                Button("Choose Card...", action: chooseCard)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private var firmware: some View {
-        Form {
-            Section {
-                Text("Take the SD card out of the player and connect it. Press Download Newest to fetch the latest firmware from FiiO, or choose an IMG file you already have. The 8 GB player takes HIFIECxx.IMG; the 512 MB one takes MINIVxx.IMG. Big updates can wipe the player's internal memory, so keep music on the SD card.")
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                HStack {
-                    Text("Newest from FiiO")
-                    Spacer()
-                    Text(player.newestFirmware.isEmpty ? "Not checked yet" : player.newestFirmware).foregroundStyle(.secondary)
-                    Button("Download Newest") { player.fetchNewestFirmware() }.disabled(player.busy)
-                }
-                HStack {
-                    Text("Firmware file")
-                    Spacer()
-                    Text(player.firmwareFile?.lastPathComponent ?? "None chosen").foregroundStyle(.secondary)
-                    Button("Choose...", action: chooseFirmware)
-                }
-                Picker("Player memory", selection: $player.firmwareDrive) {
-                    if player.drives.isEmpty { Text("No player connected").tag("") }
-                    ForEach(player.drives) { d in Text("\(d.name) (\(bytes(d.bytes)))").tag(d.id) }
-                }
-                if player.isMounted {
-                    Label("The SD card is still in. Take it out before updating.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                }
-            }
-            Section {
-                Button("Install Firmware") { player.installFirmware() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(player.busy || player.firmwareFile == nil || player.firmwareDrive.isEmpty || player.isMounted)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var bottom: some View {
-        HStack {
-            if player.busy { ProgressView().controlSize(.small) }
-            Text(player.message.isEmpty ? "Battery charge and health show on the player only: it does not report them over USB." : player.message)
-                .font(.callout).foregroundStyle(.secondary).lineLimit(2)
-            Spacer()
-            Button("Clean and Eject") { player.cleanAndEjectCard() }
-                .disabled(!player.isMounted || player.busy)
-                .help("Removes the ._ files macOS leaves on the card, then ejects it")
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-    }
-
-    private func chooseCard() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.prompt = "Use This Card"
-        panel.directoryURL = URL(fileURLWithPath: "/Volumes")
-        if panel.runModal() == .OK, let url = panel.url { player.path = url.path }
-    }
-
-    private func chooseFirmware() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.data]
-        panel.prompt = "Use This File"
-        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
-        if panel.runModal() == .OK, let url = panel.url { player.firmwareFile = url; player.message = "" }
-    }
-}
 
 /// Run from --selftest: playlist edits, firmware rules, then copy and delete on a fake card.
 func playerSelfTest() {
@@ -644,4 +474,17 @@ func playerSelfTest() {
     precondition(try! String(contentsOf: recent, encoding: .utf8) == "#EXTM3U\r\n../01 Pop/old.flac\r\n")
     precondition(Player.send([src.path], root: root.appendingPathComponent("gone"), folder: "x", subfolder: nil).contains("not plugged in"))
     precondition(Player.cleanAndEject("/Users").ok == false)
+
+    // Playlists: append once, copy another playlist's style when empty, make and read back.
+    precondition(M3U.appending("01 Pop/a.flac", to: ["#EXTM3U"], sample: "/02 Rock/x.mp3") == ["#EXTM3U", "/01 Pop/a.flac"])
+    precondition(M3U.appending("01 POP/OLD.flac", to: list) == list)
+    precondition(M3U.appending("02 Rock/z.flac", to: list).last == "../02 Rock/z.flac")
+    guard case .success(let made) = Player.makePlaylist("Road: Trip", root: root) else { preconditionFailure("make") }
+    precondition(made.lastPathComponent == "Road Trip.m3u")
+    if case .success = Player.makePlaylist("Road Trip", root: root) { preconditionFailure("duplicate allowed") }
+    if case .success = Player.makePlaylist("  ", root: root) { preconditionFailure("blank allowed") }
+    try! M3U.edit(made) { M3U.appending("01 Pop/old.flac", to: $0, sample: "../x/y.flac") }
+    let read = Player.readPlaylists(root)
+    precondition(read.map(\.name) == ["Recently Added", "Road Trip"])
+    precondition(read[1].entries == ["01 Pop/old.flac"] && read[1].sample == "../01 Pop/old.flac")
 }

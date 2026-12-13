@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build "YT to FLAC.app" from main.swift, player.swift, icon.swift and yt2flac.sh.
+# Build "YT to FLAC.app" from main.swift, player.swift, playlists.swift, playerview.swift, icon.swift and yt2flac.sh.
 # Builds beside the target and swaps in only on success, so a failed build keeps the old app.
 set -e
 cd "${0:A:h}"
@@ -11,7 +11,7 @@ trap 'rm -rf "$work" "$tmp"' EXIT
 
 mkdir -p "$tmp/Contents/MacOS" "$tmp/Contents/Resources"
 swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
-  -o "$tmp/Contents/MacOS/YTtoFLAC" main.swift player.swift
+  -o "$tmp/Contents/MacOS/YTtoFLAC" main.swift player.swift playlists.swift playerview.swift
 "$tmp/Contents/MacOS/YTtoFLAC" --selftest
 
 # A local-icon.jpg beside this script (git ignored) replaces the drawn icon on this Mac only.
@@ -30,8 +30,8 @@ cat > "$tmp/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>YTtoFLAC</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.3</string>
-  <key>CFBundleVersion</key><string>5</string>
+  <key>CFBundleShortVersionString</key><string>2.4</string>
+  <key>CFBundleVersion</key><string>6</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

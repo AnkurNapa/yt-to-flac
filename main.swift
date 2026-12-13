@@ -278,7 +278,10 @@ struct ContentView: View {
             footer
         }
         .frame(minWidth: 580, minHeight: 520)
-        .onAppear { prefillFromClipboard(); linkFocused = true }
+        .onAppear {
+            prefillFromClipboard(); linkFocused = true
+            if CommandLine.arguments.contains("--open-player") { openWindow(id: "player") }   // for screenshots and checks
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             prefillFromClipboard()
         }
@@ -608,7 +611,7 @@ struct YTtoFLACApp: App {
             .defaultSize(width: 640, height: 600)
         Window("Echo Mini", id: "player") { PlayerView() }
             .windowResizability(.contentMinSize)
-            .defaultSize(width: 680, height: 620)
+            .defaultSize(width: 980, height: 680)
     }
 }
 

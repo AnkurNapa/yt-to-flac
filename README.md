@@ -19,10 +19,11 @@ I was using [Stacher](https://stacher.io), a general video downloader, for exact
 
 ## Snowsky Echo Mini
 
-The app also looks after a Snowsky Echo Mini music player, a little like iTunes did for an iPod. Click Manage Player... to open its window.
+The app also looks after a Snowsky Echo Mini music player, a little like iTunes did for an iPod. Click Manage Player... to open its window. A sidebar lists the card's folders, its playlists and the firmware page. Songs sit in a table you can sort and search, with a now playing bar below.
 
 - **Copy new downloads to the player.** With the music card plugged in, pick a folder on the Echo Mini row ("Also copy to 05 Pop", say). Each finished download is copied there and put at the top of a playlist named Recently Added, if the card has one in its Playlists folder. Playlist downloads keep their own subfolder.
-- **See and delete songs.** The Music tab shows a storage bar (music, other files, free) and lists every folder and song on the card with sizes. Deleting a song also takes it out of every playlist.
+- **Browse, play and delete.** All Songs shows a storage bar (music, other files, free) and a table of every song with its folder, kind and size. Double-click to play on the Mac; the now playing bar shows the cover. Select one or more songs and right-click to add them to a playlist, show them in Finder or delete them. Deleting a song also takes it out of every playlist.
+- **Playlists.** The Playlists section lists the M3U files in the card's Playlists folder. The + makes a new one. Open a playlist to play it, remove songs from it or delete it. Songs a playlist names but the card no longer holds are marked "Not on the card".
 - **Clean and Eject.** macOS leaves hidden ._ files on the card. The player shows them as broken songs. They can also block a firmware update. This button removes them, then ejects the card.
 - **Install firmware.** Take the SD card out and connect the player. On the Firmware tab, Download Newest reads FiiO's firmware page, downloads the latest zip into `~/Downloads` and unzips it. You can also choose an IMG file you already have. The app checks the file matches the player (HIFIECxx.IMG for 8 GB, MINIVxx.IMG for 512 MB), copies it, cleans and ejects. Then switch the player off and on and it updates itself.
 
@@ -90,7 +91,9 @@ YouTube changes things now and then. Update yt-dlp before anything else. With Ho
 |---|---|
 | `yt2flac.sh` | The actual work: yt-dlp with `-x --audio-format flac` (or `mp3 --audio-quality 320K`) `--embed-metadata --embed-thumbnail` |
 | `main.swift` | The SwiftUI window and queue. It runs the script and reads its progress lines |
-| `player.swift` | The Echo Mini window: copying to the card, playlists, delete, firmware, clean and eject |
+| `player.swift` | The Echo Mini card: copying to it, playlist files, delete, firmware, clean and eject |
+| `playlists.swift` | Playlist changes and the Mac player for songs on the card |
+| `playerview.swift` | The Echo Mini window: sidebar, song table, playlists, firmware, now playing bar |
 | `icon.swift` | Draws the app icon at build time |
 | `build.sh` | Compiles, runs a self test, signs the app ad hoc and swaps it in only if every step worked |
 
