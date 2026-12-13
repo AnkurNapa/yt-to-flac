@@ -71,11 +71,13 @@ struct PlayerView: View {
                 Label("All Songs", systemImage: "music.note").tag("all")
                 ForEach(player.folders) { f in
                     Label(f.name, systemImage: "folder").badge(f.songs.count).tag("folder:" + f.name)
+                        .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
                 }
             }
             Section {
                 ForEach(player.playlists) { list in
                     Label(list.name, systemImage: "music.note.list").badge(list.entries.count).tag("list:" + list.id.path)
+                        .dropDestination(for: URL.self) { urls, _ in player.addDropped(urls, to: list); return true }
                 }
             } header: {
                 HStack {
@@ -127,6 +129,7 @@ struct PlayerView: View {
             playlistDetail(list)
         } else if section.hasPrefix("folder:"), let f = player.folders.first(where: { "folder:" + $0.name == section }) {
             songList(title: f.name, folders: [f], showBar: false)
+                .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
         } else {
             songList(title: "All Songs", folders: player.folders, showBar: true)
         }
@@ -165,7 +168,7 @@ struct PlayerView: View {
                 StorageBar(music: player.musicBytes, total: player.totalBytes, free: player.freeBytes, compact: false)
                     .padding(.horizontal, 20).padding(.bottom, 10)
             }
-            Table(rows, selection: $player.selectedSongs, sortOrder: $player.songSort) {
+            Table(of: SongItem.self, selection: $player.selectedSongs, sortOrder: $player.songSort) {
                 TableColumn("Title", value: \.title) { row in
                     HStack(spacing: 8) {
                         Image(systemName: now.current == row.id ? "speaker.wave.2.fill" : "music.note")
@@ -177,6 +180,9 @@ struct PlayerView: View {
                 TableColumn("Folder", value: \.folderName).width(min: 120, ideal: 170)
                 TableColumn("Kind", value: \.kind).width(min: 40, ideal: 48, max: 60)
                 TableColumn("Size", value: \.bytes) { row in Text(bytes(row.bytes)).monospacedDigit() }.width(min: 60, ideal: 70, max: 90)
+            } rows: {
+                // Rows drag out as files: onto a playlist in the sidebar, or into Finder.
+                ForEach(rows) { row in TableRow(row).draggable(row.id) }
             }
             .contextMenu(forSelectionType: URL.self) { ids in
                 songMenu(ids, rows: rows, urls: urls)
@@ -224,7 +230,8 @@ struct PlayerView: View {
             }
             if list.entries.isEmpty {
                 ContentUnavailableView("Empty playlist", systemImage: "music.note.list",
-                                       description: Text("Right-click songs in All Songs and choose Add to Playlist."))
+                                       description: Text("Drag songs here from All Songs, or right-click them and choose Add to Playlist."))
+                    .dropDestination(for: URL.self) { urls, _ in player.addDropped(urls, to: list); return true }
             } else {
                 Table(rows) {
                     TableColumn("#") { row in Text("\(row.number)").foregroundStyle(.secondary).monospacedDigit() }.width(32)

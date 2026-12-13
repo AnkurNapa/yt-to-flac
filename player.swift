@@ -498,5 +498,16 @@ func playerSelfTest() {
     let pic = be(3, 4) + be(mime.count, 4) + mime + be(0, 4) + be(0, 16) + be(img.count, 4) + img
     let flac = Array("fLaC".utf8) + [0x00] + be(34, 3) + [UInt8](repeating: 0, count: 34) + [0x86] + be(pic.count, 3) + pic
     precondition(Artwork.flacPicture(Data(flac)) == Data(img))
+    // Drops: card paths. A folder becomes a subfolder group; non-music files are left out.
+    precondition(Player.cardPath(of: root.appendingPathComponent("01 Pop/a.flac"), root: root) == "01 Pop/a.flac")
+    precondition(Player.cardPath(of: URL(fileURLWithPath: "/Users/x/a.flac"), root: root) == nil)
+    let drop = root.appendingPathComponent("drop/Album")
+    try! fm.createDirectory(at: drop, withIntermediateDirectories: true)
+    try! Data("x".utf8).write(to: drop.appendingPathComponent("1.flac"))
+    try! Data("x".utf8).write(to: drop.appendingPathComponent("notes.txt"))
+    try! Data("x".utf8).write(to: root.appendingPathComponent("drop/loose.mp3"))
+    let groups = Player.dropGroups([root.appendingPathComponent("drop/loose.mp3"), drop, root.appendingPathComponent("drop/x.txt")])
+    precondition(groups.count == 2 && groups[0].subfolder == nil && groups[0].files.count == 1)
+    precondition(groups[1].subfolder == "Album" && groups[1].files.map { ($0 as NSString).lastPathComponent } == ["1.flac"])
     precondition(Artwork.flacPicture(Data(flac.prefix(60))) == nil && Artwork.flacPicture(Data("nope".utf8)) == nil)
 }

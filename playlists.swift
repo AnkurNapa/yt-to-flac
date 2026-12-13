@@ -26,7 +26,7 @@ extension Player {
         change(list, "Removed from \(list.name)") { M3U.removing(rel, from: $0) }
     }
 
-    private func change(_ list: Playlist, _ done: String, _ edit: ([String]) -> [String]) {
+    func change(_ list: Playlist, _ done: String, _ edit: ([String]) -> [String]) {
         do { try M3U.edit(list.id, edit); message = done } catch {
             message = "Could not change \(list.name): \(error.localizedDescription)"
         }
@@ -254,4 +254,66 @@ enum Artwork {
 func timeText(_ seconds: Double) -> String {
     let s = max(0, Int(seconds.rounded()))
     return String(format: "%d:%02d", s / 60, s % 60)
+}
+
+// MARK: - Drag and drop
+
+extension Player {
+    /// The card path of a file on the card ("05 Pop/Song.flac"), or nil when it lives elsewhere.
+    static func cardPath(of url: URL, root: URL) -> String? {
+        let base = root.standardizedFileURL.path + "/"
+        let path = url.standardizedFileURL.path
+        return path.hasPrefix(base) ? String(path.dropFirst(base.count)) : nil
+    }
+
+    /// Dropped files and folders as copy jobs: loose songs go straight in, a folder keeps its name as a subfolder.
+    static func dropGroups(_ urls: [URL]) -> [(subfolder: String?, files: [String])] {
+        var loose: [String] = []
+        var groups: [(subfolder: String?, files: [String])] = []
+        for url in urls {
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                let songs = songs(in: url).map(\.id.path)
+                if !songs.isEmpty { groups.append((url.lastPathComponent, songs)) }
+            } else if audio.contains(url.pathExtension.lowercased()) {
+                loose.append(url.path)
+            }
+        }
+        return (loose.isEmpty ? [] : [(nil, loose)]) + groups
+    }
+
+    /// Copies songs dropped from the Mac into a folder on the card.
+    func importFiles(_ urls: [URL], into folder: String) {
+        let root = self.root
+        let fromMac = urls.filter { Player.cardPath(of: $0, root: root) == nil }
+        guard !fromMac.isEmpty else {
+            message = "Those songs are already on the card. Drop them on a playlist to add them to it."
+            return
+        }
+        let groups = Player.dropGroups(fromMac)
+        guard !groups.isEmpty else { message = "Nothing to copy: drop music files or folders of music."; return }
+        let count = groups.reduce(0) { $0 + $1.files.count }
+        busy = true
+        message = "Copying \(count) song\(count == 1 ? "" : "s") to \(folder)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let notes = groups.map { Player.send($0.files, root: root, folder: folder, subfolder: $0.subfolder) }
+            DispatchQueue.main.async {
+                self.busy = false
+                self.message = notes.joined(separator: " · ")
+                self.refresh()
+            }
+        }
+    }
+
+    /// Adds songs that are already on the card to a playlist.
+    func addDropped(_ urls: [URL], to list: Playlist) {
+        let rels = urls.compactMap { Player.cardPath(of: $0, root: root) }
+        guard !rels.isEmpty else {
+            message = "Only songs on the card can go in a playlist. Drop new songs on a folder first."
+            return
+        }
+        let sample = styleSample
+        change(list, rels.count == 1 ? "Added to \(list.name)" : "Added \(rels.count) songs to \(list.name)") { lines in
+            rels.reduce(lines) { M3U.appending($1, to: $0, sample: sample) }
+        }
+    }
 }
