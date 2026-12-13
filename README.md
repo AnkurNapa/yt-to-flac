@@ -22,11 +22,11 @@ I was using [Stacher](https://stacher.io), a general video downloader, for exact
 The app also looks after a Snowsky Echo Mini music player, a little like iTunes did for an iPod. Click Manage Player... to open its window.
 
 - **Copy new downloads to the player.** With the music card plugged in, pick a folder on the Echo Mini row ("Also copy to 05 Pop", say). Each finished download is copied there and put at the top of a playlist named Recently Added, if the card has one in its Playlists folder. Playlist downloads keep their own subfolder.
-- **See and delete songs.** The Music tab lists every folder and song on the card with sizes and free space. Deleting a song also takes it out of every playlist.
+- **See and delete songs.** The Music tab shows a storage bar (music, other files, free) and lists every folder and song on the card with sizes. Deleting a song also takes it out of every playlist.
 - **Clean and Eject.** macOS leaves hidden ._ files on the card. The player shows them as broken songs. They can also block a firmware update. This button removes them, then ejects the card.
-- **Install firmware.** Unzip Snowsky's firmware, take the SD card out, connect the player and pick the file on the Firmware tab. The app checks the file matches the player (HIFIECxx.IMG for 8 GB, MINIVxx.IMG for 512 MB), copies it, cleans and ejects. Then switch the player off and on and it updates itself.
+- **Install firmware.** Take the SD card out and connect the player. On the Firmware tab, Download Newest reads FiiO's firmware page, downloads the latest zip into `~/Downloads` and unzips it. You can also choose an IMG file you already have. The app checks the file matches the player (HIFIECxx.IMG for 8 GB, MINIVxx.IMG for 512 MB), copies it, cleans and ejects. Then switch the player off and on and it updates itself.
 
-The card is found at `/Volumes/Untitled`, the name the Echo Mini card gets by default. If yours has another name, choose it in the Echo Mini window. Battery level is not shown: the player does not report it over USB, so check it on the player's screen.
+The card is found at `/Volumes/Untitled`, the name the Echo Mini card gets by default. If yours has another name, choose it in the Echo Mini window. Battery charge and battery health are not shown: the player does not report them over USB, so check them on the player's screen.
 
 ## A word on quality
 

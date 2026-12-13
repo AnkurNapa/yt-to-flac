@@ -1,5 +1,5 @@
 // Renders the app icon into an .iconset folder. Usage: swift icon.swift <out.iconset>
-// A vinyl record on a midnight tile, its warm label carrying a download arrow.
+// A small pocket music player on a midnight tile; its screen carries the warm download arrow.
 import AppKit
 
 let out = CommandLine.arguments[1]
@@ -38,37 +38,45 @@ func render(_ px: Int) -> Data {
     NSGraphicsContext.saveGraphicsState()
     tile.addClip()
     NSGradient(colors: [rgb(44, 30, 92), rgb(14, 14, 32)])!.draw(in: tile, angle: -90)
-    // Warm glow behind the record.
-    let c = NSPoint(x: s / 2, y: box.midY)
-    NSGradient(colors: [rgb(255, 120, 90, 0.35), rgb(255, 120, 90, 0)])!
-        .draw(fromCenter: c, radius: 0, toCenter: c, radius: box.width * 0.55, options: [])
+    let mid = NSPoint(x: s / 2, y: box.midY)
+    NSGradient(colors: [rgb(255, 120, 90, 0.32), rgb(255, 120, 90, 0)])!
+        .draw(fromCenter: mid, radius: 0, toCenter: mid, radius: box.width * 0.6, options: [])
     NSGraphicsContext.restoreGraphicsState()
 
-    // Record with grooves and a sheen.
-    let R = box.width * 0.36
-    NSGradient(colors: [rgb(38, 36, 52), rgb(8, 8, 14)])!.draw(in: circle(c, R), angle: -60)
-    if px >= 64 {
-        for i in 0..<7 {
-            let ring = circle(c, R * (0.92 - CGFloat(i) * 0.07))
-            ring.lineWidth = max(1, s * 0.003)
-            rgb(255, 255, 255, 0.07).setStroke()
-            ring.stroke()
-        }
-    }
-    // Soft sheen from the top left, then a thin rim so the disc lifts off the tile.
-    NSGradient(colors: [rgb(255, 255, 255, 0.16), rgb(255, 255, 255, 0), rgb(255, 255, 255, 0.05)])!
-        .draw(in: circle(c, R), angle: -45)
-    let rim = circle(c, R)
-    rim.lineWidth = max(1, s * 0.004)
-    rgb(255, 255, 255, 0.18).setStroke()
-    rim.stroke()
+    // Player body: a cream slab with a soft shadow, slightly tilted for life.
+    let bw = box.width * 0.46, bh = box.width * 0.70
+    let body = NSRect(x: -bw / 2, y: -bh / 2, width: bw, height: bh)
+    let ctx = NSGraphicsContext.current!.cgContext
+    ctx.saveGState()
+    ctx.translateBy(x: mid.x, y: mid.y)
+    ctx.rotate(by: -8 * .pi / 180)
 
-    // Label: amber to coral, with a white download arrow.
-    let L = R * 0.46
-    NSGradient(colors: [rgb(255, 196, 92), rgb(255, 92, 110)])!.draw(in: circle(c, L), angle: -70)
-    let w = L * 0.22, head = L * 0.62
+    NSGraphicsContext.saveGraphicsState()
+    let bodyShadow = NSShadow()
+    bodyShadow.shadowColor = rgb(0, 0, 0, 0.45)
+    bodyShadow.shadowBlurRadius = s * 0.04
+    bodyShadow.shadowOffset = NSSize(width: s * 0.01, height: -s * 0.02)
+    bodyShadow.set()
+    let slab = NSBezierPath(roundedRect: body, xRadius: bw * 0.16, yRadius: bw * 0.16)
+    rgb(240, 234, 222).setFill()
+    slab.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSGradient(colors: [rgb(252, 249, 242), rgb(222, 214, 200)])!.draw(in: slab, angle: -90)
+
+    // Screen: dark bezel, warm glass, white download arrow.
+    let sw = bw * 0.80, sh = bh * 0.46
+    let bezel = NSRect(x: -sw / 2, y: bh / 2 - bw * 0.10 - sh, width: sw, height: sh)
+    rgb(28, 26, 40).setFill()
+    NSBezierPath(roundedRect: bezel, xRadius: sw * 0.08, yRadius: sw * 0.08).fill()
+    let glass = bezel.insetBy(dx: sw * 0.06, dy: sw * 0.06)
+    let glassPath = NSBezierPath(roundedRect: glass, xRadius: sw * 0.05, yRadius: sw * 0.05)
+    NSGradient(colors: [rgb(255, 196, 92), rgb(255, 92, 110)])!.draw(in: glassPath, angle: -70)
+
+    let c = NSPoint(x: glass.midX, y: glass.midY)
+    let L = glass.height * 0.36
+    let w = L * 0.30, head = L * 0.95
+    let top = c.y + L, tip = c.y - L, neck = tip + head * 0.62
     let arrow = NSBezierPath()
-    let top = c.y + L * 0.55, tip = c.y - L * 0.58, neck = tip + head * 0.62
     arrow.move(to: NSPoint(x: c.x - w / 2, y: top))
     arrow.line(to: NSPoint(x: c.x + w / 2, y: top))
     arrow.line(to: NSPoint(x: c.x + w / 2, y: neck))
@@ -78,9 +86,28 @@ func render(_ px: Int) -> Data {
     arrow.line(to: NSPoint(x: c.x - w / 2, y: neck))
     arrow.close()
     arrow.lineJoinStyle = .round
-    arrow.lineWidth = L * 0.06
+    arrow.lineWidth = L * 0.08
     NSColor.white.setFill(); NSColor.white.setStroke()
     arrow.fill(); arrow.stroke()
+
+    // Controls: one big round button with a ring, two small keys beside it.
+    let pad = NSPoint(x: 0, y: bezel.minY - bh * 0.25)
+    let R = bw * 0.24
+    NSGradient(colors: [rgb(214, 206, 192), rgb(244, 239, 230)])!.draw(in: circle(pad, R), angle: -90)
+    let ring = circle(pad, R)
+    ring.lineWidth = max(1, s * 0.004)
+    rgb(170, 160, 146).setStroke()
+    ring.stroke()
+    rgb(40, 36, 52).setFill()
+    circle(pad, R * 0.36).fill()
+    if px >= 64 {
+        for dx in [-1.0, 1.0] as [CGFloat] {
+            let k = circle(NSPoint(x: pad.x + dx * bw * 0.36, y: pad.y - R * 0.55), bw * 0.055)
+            rgb(196, 186, 170).setFill()
+            k.fill()
+        }
+    }
+    ctx.restoreGState()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!

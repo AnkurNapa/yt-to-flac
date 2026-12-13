@@ -94,6 +94,66 @@ enum Firmware: Equatable {
     }
 }
 
+// MARK: - Newest firmware from FiiO
+
+enum FirmwareSource {
+    /// FiiO's forum thread that lists every Echo Mini firmware zip.
+    static let page = "https://forum.fiio.com/note/showNoteContent.do?id=202501210934383987154"
+    static let host = "https://fiio-firmware.fiio.net/"
+
+    /// The highest version zip linked from the page. 512M only zips are skipped: newer zips carry both images.
+    static func newest(in html: String) -> (version: [Int], url: String)? {
+        let re = try! NSRegularExpression(pattern: #"https://fiio-firmware\.fiio\.net/[^"'\s<>]+\.zip"#)
+        var best: (version: [Int], url: String)?
+        for m in re.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let range = Range(m.range, in: html) else { continue }
+            let link = String(html[range])
+            let name = (link.removingPercentEncoding ?? link).uppercased()
+            guard !name.contains("512M"),
+                  let v = name.range(of: #"V\d+(\.\d+)+"#, options: .regularExpression) else { continue }
+            let version = name[v].dropFirst().split(separator: ".").compactMap { Int($0) }
+            if best == nil || best!.version.lexicographicallyPrecedes(version) { best = (version, link) }
+        }
+        return best
+    }
+
+    static func label(_ v: [Int]) -> String { "V" + v.map(String.init).joined(separator: ".") }
+
+    /// Downloads and unzips the newest firmware into ~/Downloads, then returns its IMG for this player size.
+    static func download(wantMini: Bool) -> Result<(version: String, image: URL), FirmwareError> {
+        let fm = FileManager.default
+        let page = Player.run("/usr/bin/curl", ["-sfL", "--max-time", "30", "-A", "Mozilla/5.0", FirmwareSource.page])
+        guard page.code == 0, let found = newest(in: page.out), found.url.hasPrefix(host) else {
+            return .failure(FirmwareError("Could not read FiiO's firmware page. Download the zip by hand and choose the IMG file."))
+        }
+        let version = label(found.version)
+        let dir = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads/echo-mini-fw-" + version.lowercased())
+        let zip = dir.appendingPathComponent("firmware.zip")
+        let out = dir.appendingPathComponent("unzipped")
+        try? fm.removeItem(at: out)   // only the parts this app writes
+        do { try fm.createDirectory(at: out, withIntermediateDirectories: true) } catch {
+            return .failure(FirmwareError("Could not make \(dir.path): \(error.localizedDescription)"))
+        }
+        let get = Player.run("/usr/bin/curl", ["-sfL", "--max-time", "300", "-A", "Mozilla/5.0", "-o", zip.path, found.url])
+        guard get.code == 0 else { return .failure(FirmwareError("The firmware download failed. Check the internet connection and try again.")) }
+        guard Player.run("/usr/bin/ditto", ["-x", "-k", zip.path, out.path]).code == 0 else {
+            return .failure(FirmwareError("The firmware zip would not open. Try again, or download it by hand."))
+        }
+        let prefix = wantMini ? "MINIV" : "HIFIEC"
+        let walk = fm.enumerator(at: out, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        while let f = walk?.nextObject() as? URL {
+            let n = f.lastPathComponent.uppercased()
+            if n.hasPrefix(prefix) && n.hasSuffix(".IMG") { return .success((version, f)) }
+        }
+        return .failure(FirmwareError("\(version) has no \(prefix)xx.IMG file for this player."))
+    }
+}
+
+struct FirmwareError: Error {
+    let text: String
+    init(_ text: String) { self.text = text }
+}
+
 // MARK: - The player
 
 struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64 }
@@ -120,6 +180,7 @@ final class Player: ObservableObject {
     @Published var pendingDelete: PendingDelete?
     @Published var firmwareFile: URL?
     @Published var firmwareDrive = ""
+    @Published var newestFirmware = ""   // "V5.0.0" once fetched
 
     private init() {
         path = UserDefaults.standard.string(forKey: "playerPath") ?? "/Volumes/Untitled"
@@ -132,6 +193,29 @@ final class Player: ObservableObject {
     }
 
     var root: URL { URL(fileURLWithPath: path) }
+    var musicBytes: Int64 { folders.reduce(0) { $0 + $1.songs.reduce(0) { $0 + $1.bytes } } }
+
+    /// Fetches the newest firmware from FiiO and picks the file that suits the connected player.
+    func fetchNewestFirmware() {
+        let size = drives.first { $0.id == firmwareDrive }?.bytes ?? 0
+        let wantMini = size > 0 && size < 2_000_000_000
+        busy = true
+        message = "Looking for the newest firmware on FiiO's site..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = FirmwareSource.download(wantMini: wantMini)
+            DispatchQueue.main.async {
+                self.busy = false
+                switch result {
+                case .success(let got):
+                    self.newestFirmware = got.version
+                    self.firmwareFile = got.image
+                    self.message = "Firmware \(got.version) downloaded to ~/Downloads. Ready to install."
+                case .failure(let e):
+                    self.message = e.text
+                }
+            }
+        }
+    }
     var sendFolder: String? { isMounted && folders.contains { $0.name == sendTo } ? sendTo : nil }
 
     func refresh() {
@@ -320,6 +404,46 @@ final class Player: ObservableObject {
     }
 }
 
+/// Music, other files and free space on the card, like iTunes showed for an iPod.
+struct StorageBar: View {
+    let music: Int64, total: Int64, free: Int64
+
+    var body: some View {
+        let other = max(0, total - free - music)
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { g in
+                HStack(spacing: 0) {
+                    Rectangle().fill(Color.orange).frame(width: width(music, g.size.width))
+                    Rectangle().fill(Color.purple.opacity(0.6)).frame(width: width(other, g.size.width))
+                    Rectangle().fill(Color.secondary.opacity(0.18))
+                }
+            }
+            .frame(height: 12)
+            .clipShape(Capsule())
+            HStack(spacing: 14) {
+                key(.orange, "Music", music)
+                key(.purple.opacity(0.6), "Other", other)
+                key(.secondary.opacity(0.3), "Free", free)
+                Spacer()
+                Text("\(bytes(total)) card").foregroundStyle(.secondary)
+            }
+            .font(.caption)
+        }
+    }
+
+    private func width(_ part: Int64, _ full: CGFloat) -> CGFloat {
+        total > 0 ? full * CGFloat(Double(part) / Double(total)) : 0
+    }
+
+    private func key(_ color: Color, _ name: String, _ n: Int64) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(name)
+            Text(bytes(n)).foregroundStyle(.secondary).monospacedDigit()
+        }
+    }
+}
+
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
 
 // MARK: - The Echo Mini window
@@ -373,6 +497,9 @@ struct PlayerView: View {
 
     @ViewBuilder private var music: some View {
         if player.isMounted {
+            StorageBar(music: player.musicBytes, total: player.totalBytes, free: player.freeBytes)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            Divider()
             List {
                 ForEach(player.folders) { f in
                     Section("\(f.name) · \(f.songs.count)") {
@@ -407,10 +534,16 @@ struct PlayerView: View {
     private var firmware: some View {
         Form {
             Section {
-                Text("Download the firmware zip from Snowsky and unzip it. Take the SD card out of the player, connect the player, then pick the file here. The 8 GB player takes HIFIECxx.IMG; the 512 MB one takes MINIVxx.IMG.")
+                Text("Take the SD card out of the player and connect it. Press Download Newest to fetch the latest firmware from FiiO, or choose an IMG file you already have. The 8 GB player takes HIFIECxx.IMG; the 512 MB one takes MINIVxx.IMG. Big updates can wipe the player's internal memory, so keep music on the SD card.")
                     .foregroundStyle(.secondary)
             }
             Section {
+                HStack {
+                    Text("Newest from FiiO")
+                    Spacer()
+                    Text(player.newestFirmware.isEmpty ? "Not checked yet" : player.newestFirmware).foregroundStyle(.secondary)
+                    Button("Download Newest") { player.fetchNewestFirmware() }.disabled(player.busy)
+                }
                 HStack {
                     Text("Firmware file")
                     Spacer()
@@ -438,7 +571,7 @@ struct PlayerView: View {
     private var bottom: some View {
         HStack {
             if player.busy { ProgressView().controlSize(.small) }
-            Text(player.message.isEmpty ? "Battery level is shown on the player itself; it does not report it over USB." : player.message)
+            Text(player.message.isEmpty ? "Battery charge and health show on the player only: it does not report them over USB." : player.message)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(2)
             Spacer()
             Button("Clean and Eject") { player.cleanAndEjectCard() }
@@ -482,6 +615,14 @@ func playerSelfTest() {
     precondition(Firmware.problem(fileName: "HIFIEC50.IMG", driveBytes: 7_800_000_000) == nil)
     precondition(Firmware.problem(fileName: "HIFIEC50.IMG", driveBytes: 500_000_000) != nil)
     precondition(Firmware.problem(fileName: "MINIV500.IMG", driveBytes: 7_800_000_000) != nil)
+
+    let page = #"<a href="https://fiio-firmware.fiio.net/ECHO%20MINI/ECHO%20MINI%20V3.9.0.zip">a</a> "#
+        + #"<a href="https://fiio-firmware.fiio.net/ECHO%20MINI/ECHO%20MINI%20V5.0.0.zip">b</a> "#
+        + #"<a href="https://fiio-firmware.fiio.net/ECHO%20MINI/ECHO%20MINI%20V9.7%20512M.zip">c</a> "#
+        + #"<a href="https://fiio-firmware.fiio.net/EN/ECHO%20MINI%20V1.4.6.zip">d</a>"#
+    let newest = FirmwareSource.newest(in: page)!
+    precondition(newest.version == [5, 0, 0] && newest.url.hasSuffix("V5.0.0.zip"))
+    precondition(FirmwareSource.label([5, 0, 0]) == "V5.0.0" && FirmwareSource.newest(in: "nothing") == nil)
 
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent("yt2flac-card-\(UUID().uuidString)")
