@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build "YT to FLAC.app" from main.swift, icon.swift and yt2flac.sh.
+# Build "YT to FLAC.app" from main.swift, player.swift, icon.swift and yt2flac.sh.
 # Builds beside the target and swaps in only on success, so a failed build keeps the old app.
 set -e
 cd "${0:A:h}"
@@ -11,7 +11,7 @@ trap 'rm -rf "$work" "$tmp"' EXIT
 
 mkdir -p "$tmp/Contents/MacOS" "$tmp/Contents/Resources"
 swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
-  -o "$tmp/Contents/MacOS/YTtoFLAC" main.swift
+  -o "$tmp/Contents/MacOS/YTtoFLAC" main.swift player.swift
 "$tmp/Contents/MacOS/YTtoFLAC" --selftest
 
 swift icon.swift "$work/AppIcon.iconset"
@@ -29,8 +29,8 @@ cat > "$tmp/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>YTtoFLAC</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.1</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>2.2</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

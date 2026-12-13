@@ -37,6 +37,8 @@ final class Job: ObservableObject, Identifiable {
     let wholePlaylist: Bool
     let folder: String
     let format: String   // "flac" or "mp3", passed to yt2flac.sh
+    let playerFolder: String?   // Echo Mini genre folder to copy into when done
+    @Published var playerNote = ""
     @Published var title: String
     @Published var trackTitle = ""
     @Published var thumbnail: URL?
@@ -49,11 +51,12 @@ final class Job: ObservableObject, Identifiable {
     var process: Process?
     var cancelRequested = false
 
-    init(url: String, wholePlaylist: Bool, folder: String, format: String = "flac") {
+    init(url: String, wholePlaylist: Bool, folder: String, format: String = "flac", playerFolder: String? = nil) {
         self.url = url
         self.wholePlaylist = wholePlaylist
         self.folder = folder
         self.format = format
+        self.playerFolder = playerFolder
         self.title = url
     }
 
@@ -68,7 +71,7 @@ final class Job: ObservableObject, Identifiable {
 
     func reset() {
         state = .queued; trackProgress = 0; trackIndex = nil; trackCount = nil
-        saved = []; errors = []; process = nil; cancelRequested = false; trackTitle = ""
+        saved = []; errors = []; process = nil; cancelRequested = false; trackTitle = ""; playerNote = ""
     }
 
     /// One line of yt2flac.sh output in app mode (@ITEM, @PROG, @POST, @DONE or an ERROR).
@@ -109,8 +112,8 @@ final class Downloader: ObservableObject {
 
     var hasWork: Bool { jobs.contains { $0.isActive || $0.state == .queued } }
 
-    func add(url: String, wholePlaylist: Bool, folder: String, format: String) {
-        enqueue(Job(url: url, wholePlaylist: wholePlaylist, folder: folder, format: format))
+    func add(url: String, wholePlaylist: Bool, folder: String, format: String, playerFolder: String?) {
+        enqueue(Job(url: url, wholePlaylist: wholePlaylist, folder: folder, format: format, playerFolder: playerFolder))
     }
 
     /// Retry goes to the top of the list, so it runs after jobs already waiting.
@@ -202,10 +205,25 @@ final class Downloader: ObservableObject {
         } else if !job.saved.isEmpty {
             job.state = .done
             NSSound(named: "Glass")?.play()
+            copyToPlayer(job)
         } else {
             job.state = .failed(job.errors.last ?? "The download stopped (code \(code)).")
         }
         pump()
+    }
+}
+
+extension Downloader {
+    /// Sends a finished download to the Echo Mini card, if one was chosen when it was added.
+    func copyToPlayer(_ job: Job) {
+        guard let folder = job.playerFolder, let first = job.saved.first else { return }
+        let files = job.saved, root = Player.shared.root
+        let sub = job.wholePlaylist ? URL(fileURLWithPath: first).deletingLastPathComponent().lastPathComponent : nil
+        job.playerNote = "Copying to the player..."
+        DispatchQueue.global(qos: .utility).async {
+            let note = Player.send(files, root: root, folder: folder, subfolder: sub)
+            DispatchQueue.main.async { job.playerNote = note; Player.shared.refresh() }
+        }
     }
 }
 
@@ -245,6 +263,8 @@ struct ContentView: View {
     @AppStorage("saveFolder") private var folder = NSHomeDirectory() + "/Downloads"
     @AppStorage("audioFormat") private var format = "flac"
     @ObservedObject private var form = LinkForm.shared
+    @ObservedObject private var player = Player.shared
+    @Environment(\.openWindow) private var openWindow
     @FocusState private var linkFocused: Bool
 
     private var kind: LinkKind { LinkKind(form.link) }
@@ -257,7 +277,7 @@ struct ContentView: View {
             Divider()
             footer
         }
-        .frame(minWidth: 580, minHeight: 480)
+        .frame(minWidth: 580, minHeight: 520)
         .onAppear { prefillFromClipboard(); linkFocused = true }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             prefillFromClipboard()
@@ -308,6 +328,23 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
                 .help("FLAC keeps YouTube's best audio with no further loss. MP3 320 kbps plays on anything.")
+            }
+            .font(.callout)
+
+            HStack(spacing: 6) {
+                Image(systemName: "sdcard").foregroundStyle(.secondary)
+                Text("Echo Mini").foregroundStyle(.secondary)
+                if player.isMounted {
+                    Picker("", selection: $player.sendTo) {
+                        Text("Keep on Mac only").tag("")
+                        ForEach(player.folders) { f in Text("Also copy to \(f.name)").tag(f.name) }
+                    }
+                    .labelsHidden().fixedSize()
+                } else {
+                    Text("not plugged in").foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Button("Manage Player...") { openWindow(id: "player") }.buttonStyle(.link)
             }
             .font(.callout)
         }
@@ -382,7 +419,7 @@ struct ContentView: View {
         let url = form.link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard kind.canDownload else { return }
         let whole = kind == .playlist || (kind == .videoInPlaylist && form.wholePlaylist)
-        dl.add(url: url, wholePlaylist: whole, folder: folder, format: format)
+        dl.add(url: url, wholePlaylist: whole, folder: folder, format: format, playerFolder: player.sendFolder)
         form.lastAdded = url
         form.link = ""
         form.wholePlaylist = false
@@ -513,9 +550,10 @@ struct JobRow: View {
         case .downloading: return trackPrefix + "Downloading \(Int(job.trackProgress * 100))%" + trackName
         case .converting: return trackPrefix + "Converting to \(formatName)" + trackName
         case .done:
-            guard job.wholePlaylist else { return "Saved as \(formatName)" }
+            let note = job.playerNote.isEmpty ? "" : " · " + job.playerNote
+            guard job.wholePlaylist else { return "Saved as \(formatName)" + note }
             let skipped = job.errors.count
-            return "Saved \(job.saved.count) tracks" + (skipped > 0 ? " · \(skipped) could not be saved (hover for why)" : "")
+            return "Saved \(job.saved.count) tracks" + (skipped > 0 ? " · \(skipped) could not be saved (hover for why)" : "") + note
         case .failed(let msg): return msg
         case .cancelled: return "Cancelled"
         }
@@ -567,7 +605,10 @@ struct YTtoFLACApp: App {
     var body: some Scene {
         Window("YT to FLAC", id: "main") { ContentView() }
             .windowResizability(.contentMinSize)
-            .defaultSize(width: 640, height: 560)
+            .defaultSize(width: 640, height: 600)
+        Window("Echo Mini", id: "player") { PlayerView() }
+            .windowResizability(.contentMinSize)
+            .defaultSize(width: 680, height: 620)
     }
 }
 
@@ -596,5 +637,6 @@ func selfTest() {
     let reader = LineReader()
     precondition(reader.feed(Data("a\nb".utf8)) == ["a"] && reader.feed(Data("c\n".utf8)) == ["bc"])
     precondition(reader.feed(Data("tail".utf8)).isEmpty && reader.flush() == ["tail"] && reader.flush().isEmpty)
+    playerSelfTest()
     print("selftest ok")
 }

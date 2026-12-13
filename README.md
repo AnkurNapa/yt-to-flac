@@ -17,6 +17,17 @@ I was using [Stacher](https://stacher.io), a general video downloader, for exact
 - A cancelled download leaves nothing behind. The work happens in a temp folder and only finished files move into yours.
 - Files are named by video title. Downloading the same video again replaces its file. Two different videos with the same title also share a name, so the newer one replaces the older.
 
+## Snowsky Echo Mini
+
+The app also looks after a Snowsky Echo Mini music player, a little like iTunes did for an iPod. Click Manage Player... to open its window.
+
+- **Copy new downloads to the player.** With the music card plugged in, pick a folder on the Echo Mini row ("Also copy to 05 Pop", say). Each finished download is copied there and put at the top of a playlist named Recently Added, if the card has one in its Playlists folder. Playlist downloads keep their own subfolder.
+- **See and delete songs.** The Music tab lists every folder and song on the card with sizes and free space. Deleting a song also takes it out of every playlist.
+- **Clean and Eject.** macOS leaves hidden ._ files on the card. The player shows them as broken songs. They can also block a firmware update. This button removes them, then ejects the card.
+- **Install firmware.** Unzip Snowsky's firmware, take the SD card out, connect the player and pick the file on the Firmware tab. The app checks the file matches the player (HIFIECxx.IMG for 8 GB, MINIVxx.IMG for 512 MB), copies it, cleans and ejects. Then switch the player off and on and it updates itself.
+
+The card is found at `/Volumes/Untitled`, the name the Echo Mini card gets by default. If yours has another name, choose it in the Echo Mini window. Battery level is not shown: the player does not report it over USB, so check it on the player's screen.
+
 ## A word on quality
 
 YouTube's best audio is Opus at about 160 kbps. FLAC stores that exactly, with no second round of loss, but it cannot put back what YouTube already threw away. The file reports 24-bit because that is what the decoder writes out. There is no extra detail in those bits.
@@ -79,6 +90,7 @@ YouTube changes things now and then. Update yt-dlp before anything else. With Ho
 |---|---|
 | `yt2flac.sh` | The actual work: yt-dlp with `-x --audio-format flac` (or `mp3 --audio-quality 320K`) `--embed-metadata --embed-thumbnail` |
 | `main.swift` | The SwiftUI window and queue. It runs the script and reads its progress lines |
+| `player.swift` | The Echo Mini window: copying to the card, playlists, delete, firmware, clean and eject |
 | `icon.swift` | Draws the app icon at build time |
 | `build.sh` | Compiles, runs a self test, signs the app ad hoc and swaps it in only if every step worked |
 
