@@ -55,7 +55,17 @@ struct PlayerView: View {
 
     // MARK: sidebar
 
+    /// The list scrolls; the Echo Mini status stays pinned underneath it.
     private var sidebar: some View {
+        VStack(spacing: 0) {
+            sidebarList
+            Divider()
+            deviceCard
+        }
+        .navigationSplitViewColumnWidth(min: 200, ideal: 230)
+    }
+
+    private var sidebarList: some View {
         List(selection: $player.section) {
             Section("Library") {
                 Label("All Songs", systemImage: "music.note").tag("all")
@@ -80,8 +90,6 @@ struct PlayerView: View {
             }
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 200, ideal: 230)
-        .safeAreaInset(edge: .bottom) { deviceCard }
     }
 
     /// The player at the foot of the sidebar: name, songs and a small storage bar.
@@ -98,6 +106,7 @@ struct PlayerView: View {
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: detail
@@ -164,9 +173,10 @@ struct PlayerView: View {
                         Text(row.title).fontWeight(now.current == row.id ? .semibold : .regular)
                     }
                 }
-                TableColumn("Folder", value: \.folderName)
-                TableColumn("Kind", value: \.kind).width(min: 44, ideal: 56)
-                TableColumn("Size", value: \.bytes) { row in Text(bytes(row.bytes)).monospacedDigit() }.width(min: 60, ideal: 76)
+                .width(min: 220, ideal: 380)
+                TableColumn("Folder", value: \.folderName).width(min: 120, ideal: 170)
+                TableColumn("Kind", value: \.kind).width(min: 40, ideal: 48, max: 60)
+                TableColumn("Size", value: \.bytes) { row in Text(bytes(row.bytes)).monospacedDigit() }.width(min: 60, ideal: 70, max: 90)
             }
             .contextMenu(forSelectionType: URL.self) { ids in
                 songMenu(ids, rows: rows, urls: urls)
@@ -201,10 +211,9 @@ struct PlayerView: View {
     }
 
     private func playlistDetail(_ list: Playlist) -> some View {
-        let fm = FileManager.default
         let q = player.search.trimmingCharacters(in: .whitespaces).lowercased()
         let rows = list.entries.enumerated().map { i, rel in
-            PlaylistRow(number: i + 1, rel: rel, url: player.url(for: rel), there: fm.fileExists(atPath: player.url(for: rel).path))
+            PlaylistRow(number: i + 1, rel: rel, url: player.url(for: rel), there: !list.missing.contains(rel))
         }.filter { q.isEmpty || $0.rel.lowercased().contains(q) }
         let urls = rows.map(\.url)
         return VStack(spacing: 0) {
@@ -343,6 +352,7 @@ struct PlayerView: View {
 
 struct NowPlayingBar: View {
     @ObservedObject var now: NowPlaying
+    @ObservedObject var clock = PlaybackClock.shared
 
     var body: some View {
         HStack(spacing: 14) {
@@ -362,10 +372,10 @@ struct NowPlayingBar: View {
                 Text(now.current == nil ? "Not playing" : now.title).lineLimit(1).font(.callout.weight(.medium))
                 if now.current != nil {
                     HStack(spacing: 8) {
-                        Text(clock(now.position)).monospacedDigit()
-                        Slider(value: Binding(get: { now.position }, set: { now.seek($0) }), in: 0...max(1, now.duration))
+                        Text(timeText(clock.position)).monospacedDigit()
+                        Slider(value: Binding(get: { clock.position }, set: { now.seek($0) }), in: 0...max(1, clock.duration))
                             .controlSize(.mini)
-                        Text(clock(now.duration)).monospacedDigit()
+                        Text(timeText(clock.duration)).monospacedDigit()
                     }
                     .font(.caption).foregroundStyle(.secondary)
                 }

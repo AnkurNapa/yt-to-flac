@@ -174,7 +174,10 @@ struct PlayerFolder: Identifiable { let id: URL; let name: String; let songs: [S
 struct PendingDelete { let song: Song; let folder: PlayerFolder }
 struct Drive: Identifiable, Hashable { let id: String; let name: String; let bytes: Int64 }
 /// An M3U file in Playlists/. entries are card paths such as "05 Pop/Song.flac"; sample is one raw line, for style.
-struct Playlist: Identifiable, Hashable { let id: URL; let name: String; let entries: [String]; let sample: String? }
+struct Playlist: Identifiable, Hashable {
+    let id: URL; let name: String; let entries: [String]; let sample: String?
+    var missing: Set<String> = []   // entries with no file on the card, found when the card is read
+}
 
 final class Player: ObservableObject {
     static let shared = Player()
@@ -487,4 +490,13 @@ func playerSelfTest() {
     let read = Player.readPlaylists(root)
     precondition(read.map(\.name) == ["Recently Added", "Road Trip"])
     precondition(read[1].entries == ["01 Pop/old.flac"] && read[1].sample == "../01 Pop/old.flac")
+    precondition(read[1].missing == ["01 Pop/old.flac"])   // the card holds no old.flac
+
+    // FLAC cover: STREAMINFO, then a PICTURE block holding the bytes "IMG!".
+    func be(_ n: Int, _ k: Int) -> [UInt8] { (0..<k).reversed().map { UInt8((n >> ($0 * 8)) & 0xFF) } }
+    let mime = Array("image/jpeg".utf8), img = Array("IMG!".utf8)
+    let pic = be(3, 4) + be(mime.count, 4) + mime + be(0, 4) + be(0, 16) + be(img.count, 4) + img
+    let flac = Array("fLaC".utf8) + [0x00] + be(34, 3) + [UInt8](repeating: 0, count: 34) + [0x86] + be(pic.count, 3) + pic
+    precondition(Artwork.flacPicture(Data(flac)) == Data(img))
+    precondition(Artwork.flacPicture(Data(flac.prefix(60))) == nil && Artwork.flacPicture(Data("nope".utf8)) == nil)
 }
