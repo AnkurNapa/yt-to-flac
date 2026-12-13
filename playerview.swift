@@ -69,6 +69,7 @@ struct PlayerView: View {
         List(selection: $player.section) {
             Section("Library") {
                 Label("All Songs", systemImage: "music.note").tag("all")
+                Label("Artists", systemImage: "music.mic").tag("artists")
                 ForEach(player.folders) { f in
                     Label(f.name, systemImage: "folder").badge(f.songs.count).tag("folder:" + f.name)
                         .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
@@ -127,6 +128,8 @@ struct PlayerView: View {
             }
         } else if section.hasPrefix("list:"), let list = player.playlists.first(where: { "list:" + $0.id.path == section }) {
             playlistDetail(list)
+        } else if section == "artists" {
+            artistsView
         } else if section.hasPrefix("folder:"), let f = player.folders.first(where: { "folder:" + $0.name == section }) {
             songList(title: f.name, folders: [f], showBar: false)
                 .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
@@ -154,12 +157,45 @@ struct PlayerView: View {
     private func items(_ folders: [PlayerFolder]) -> [SongItem] {
         let q = player.search.trimmingCharacters(in: .whitespaces).lowercased()
         return folders.flatMap { f in f.songs.map { SongItem(song: $0, folder: f) } }
-            .filter { q.isEmpty || $0.title.lowercased().contains(q) || $0.folderName.lowercased().contains(q) }
+            .filter { q.isEmpty || $0.title.lowercased().contains(q) || $0.folderName.lowercased().contains(q)
+                || $0.artist.lowercased().contains(q) }
             .sorted(using: player.songSort)
     }
 
+    /// Artists down the left like Music, their songs on the right. A song by two artists shows under both.
+    private var artistsView: some View {
+        let all = items(player.folders)
+        var count: [String: Int] = [:]
+        for row in all { for a in Tags.artists(in: row.song.artist) { count[a, default: 0] += 1 } }
+        let names = count.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let chosen = player.artist.flatMap { count[$0] == nil ? nil : $0 } ?? names.first
+        return HStack(spacing: 0) {
+            List(selection: $player.artist) {
+                ForEach(names, id: \.self) { name in
+                    HStack {
+                        Text(name).lineLimit(1)
+                        Spacer()
+                        Text("\(count[name] ?? 0)").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    .tag(Optional(name))
+                }
+            }
+            .listStyle(.inset)
+            .frame(width: 240)
+            Divider()
+            if let chosen {
+                songTable(title: chosen, rows: all.filter { Tags.artists(in: $0.song.artist).contains(chosen) }, showBar: false)
+            } else {
+                ContentUnavailableView("No artists", systemImage: "music.mic")
+            }
+        }
+    }
+
     private func songList(title: String, folders: [PlayerFolder], showBar: Bool) -> some View {
-        let rows = items(folders)
+        songTable(title: title, rows: items(folders), showBar: showBar)
+    }
+
+    private func songTable(title: String, rows: [SongItem], showBar: Bool) -> some View {
         let urls = rows.map(\.id)
         return VStack(spacing: 0) {
             header(title, "\(rows.count) songs · \(bytes(rows.reduce(0) { $0 + $1.bytes }))",
@@ -177,6 +213,7 @@ struct PlayerView: View {
                     }
                 }
                 .width(min: 220, ideal: 380)
+                TableColumn("Artist", value: \.artist).width(min: 120, ideal: 170)
                 TableColumn("Folder", value: \.folderName).width(min: 120, ideal: 170)
                 TableColumn("Kind", value: \.kind).width(min: 40, ideal: 48, max: 60)
                 TableColumn("Size", value: \.bytes) { row in Text(bytes(row.bytes)).monospacedDigit() }.width(min: 60, ideal: 70, max: 90)
@@ -447,6 +484,7 @@ struct SongItem: Identifiable {
     var id: URL { song.id }
     var title: String { song.id.deletingPathExtension().lastPathComponent }
     var folderName: String { folder.name }
+    var artist: String { song.artist.isEmpty ? "Unknown Artist" : song.artist }
     var kind: String { song.id.pathExtension.uppercased() }
     var bytes: Int64 { song.bytes }
     var rel: String { folder.name + "/" + song.name }

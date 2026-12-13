@@ -169,7 +169,7 @@ struct FirmwareError: Error {
 
 // MARK: - The player
 
-struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64 }
+struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64; var artist = "" }
 struct PlayerFolder: Identifiable { let id: URL; let name: String; let songs: [Song] }
 struct PendingDelete { let song: Song; let folder: PlayerFolder }
 struct Drive: Identifiable, Hashable { let id: String; let name: String; let bytes: Int64 }
@@ -199,6 +199,7 @@ final class Player: ObservableObject {
     @Published var busy = false
     @Published var pendingDelete: [PendingDelete] = []   // waiting for the user to confirm
     @Published var search = ""
+    @Published var artist: String?   // chosen in the Artists view
     @Published var selectedSongs = Set<URL>()
     @Published var songSort = [KeyPathComparator(\SongItem.title)]
     @Published var firmwareFile: URL?
@@ -284,7 +285,8 @@ final class Player: ObservableObject {
         var out: [Song] = []
         for case let url as URL in walk where audio.contains(url.pathExtension.lowercased()) {
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            out.append(Song(id: url, name: url.resolvingSymlinksInPath().pathComponents.dropFirst(depth).joined(separator: "/"), bytes: Int64(size)))
+            out.append(Song(id: url, name: url.resolvingSymlinksInPath().pathComponents.dropFirst(depth).joined(separator: "/"),
+                            bytes: Int64(size), artist: Tags.artist(url, size: size)))
         }
         return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -491,6 +493,15 @@ func playerSelfTest() {
     precondition(read.map(\.name) == ["Recently Added", "Road Trip"])
     precondition(read[1].entries == ["01 Pop/old.flac"] && read[1].sample == "../01 Pop/old.flac")
     precondition(read[1].missing == ["01 Pop/old.flac"])   // the card holds no old.flac
+
+    // Artist tags: reading a Vorbis comment block, then splitting a tag into artists.
+    let comment = Array(be(0, 0)) + [3, 0, 0, 0] + Array("abc".utf8) + [2, 0, 0, 0]
+        + [9, 0, 0, 0] + Array("TITLE=Ab!".utf8) + [14, 0, 0, 0] + Array("artist=Junoon!".utf8)
+    precondition(Tags.vorbisArtist(Data(comment)) == "Junoon!")
+    precondition(Tags.artists(in: "A.R. Rahman, Arijit Singh") == ["A.R. Rahman", "Arijit Singh"])
+    precondition(Tags.artists(in: "Zain Ali & Zohaib Ali") == ["Zain Ali & Zohaib Ali"])
+    precondition(Tags.artists(in: "Bally Sagoo feat. Malkit Singh") == ["Bally Sagoo", "Malkit Singh"])
+    precondition(Tags.artists(in: "") == ["Unknown Artist"])
 
     // FLAC cover: STREAMINFO, then a PICTURE block holding the bytes "IMG!".
     func be(_ n: Int, _ k: Int) -> [UInt8] { (0..<k).reversed().map { UInt8((n >> ($0 * 8)) & 0xFF) } }
