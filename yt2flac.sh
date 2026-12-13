@@ -1,12 +1,26 @@
 #!/bin/zsh
 # Save the best audio of a YouTube link as FLAC in ~/Downloads, as Stacher does.
-# Usage: yt2flac.sh [--playlist] <url>
+# Usage: yt2flac.sh [--playlist] [--mp3] <url>
+#   --mp3 saves 320 kbps MP3 instead of FLAC (plays on anything; FLAC stays the default).
 #   Prints each saved file path. With --playlist it saves every track into
 #   ~/Downloads/<playlist title>/, skips private or removed videos and ends with "SKIPPED <n>".
-# Env: YT2FLAC_DIR sets the save folder. YT2FLAC_UI=1 prints @ITEM, @PROG, @POST and @DONE lines for the app.
+# Env: YT2FLAC_DIR sets the save folder. YT2FLAC_FORMAT=mp3 is the same as --mp3. YT2FLAC_UI=1 prints @ITEM, @PROG, @POST and @DONE lines for the app.
 setopt nullglob
 playlist=0
-[[ "$1" == --playlist ]] && { playlist=1; shift; }
+fmt="${YT2FLAC_FORMAT:-flac}"
+while [[ "$1" == --* ]]; do
+  case "$1" in
+    --playlist) playlist=1 ;;
+    --mp3) fmt=mp3 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$fmt" in
+  flac) audio=(--audio-format flac) ;;
+  mp3) audio=(--audio-format mp3 --audio-quality 320K) ;;
+  *) echo "Unknown format: $fmt (use flac or mp3)" >&2; exit 2 ;;
+esac
 url="$1"
 [[ "$url" == http*://* ]] || { echo "Not a link: $url" >&2; exit 2; }
 
@@ -35,7 +49,7 @@ else
   out="%(title)s.%(ext)s"
 fi
 
-# Work in a temp folder; only finished FLACs move into $dir, so a cancel leaves nothing half-written.
+# Work in a temp folder; only finished files move into $dir, so a cancel leaves nothing half-written.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'rm -rf "$tmp"; exit 143' TERM INT
@@ -43,8 +57,9 @@ trap 'rm -rf "$tmp"; exit 143' TERM INT
 # --force-overwrites: a repeat download replaces the file; otherwise yt-dlp embeds a second cover.
 # ponytail: files are named by title like Stacher, so two different videos with one title share a name.
 # bestaudio takes YouTube's top stream (Opus about 160 kbps); FLAC keeps it bit for bit, no further loss.
+# MP3 at 320 kbps is the top MP3 rate: the most a lossy copy of that stream can keep, not more than the source.
 grab() {
-  yt-dlp "${mode[@]}" -f "bestaudio/best" -x --audio-format flac --force-overwrites \
+  yt-dlp "${mode[@]}" -f "bestaudio/best" -x "${audio[@]}" --force-overwrites \
     --embed-metadata --embed-thumbnail --convert-thumbnails jpg \
     "${js[@]}" -P "$dir" -P "temp:$tmp" -o "$out" \
     --no-simulate --quiet --no-warnings "${prog[@]}" \

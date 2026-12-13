@@ -1,4 +1,4 @@
-// YT to FLAC: paste a YouTube link or playlist, get FLAC files.
+// YT to FLAC: paste a YouTube link or playlist, get FLAC (or 320 kbps MP3) files.
 // The download work lives in yt2flac.sh (bundled in Resources); this file is the window and the queue.
 import SwiftUI
 import AppKit
@@ -36,6 +36,7 @@ final class Job: ObservableObject, Identifiable {
     let url: String
     let wholePlaylist: Bool
     let folder: String
+    let format: String   // "flac" or "mp3", passed to yt2flac.sh
     @Published var title: String
     @Published var trackTitle = ""
     @Published var thumbnail: URL?
@@ -48,10 +49,11 @@ final class Job: ObservableObject, Identifiable {
     var process: Process?
     var cancelRequested = false
 
-    init(url: String, wholePlaylist: Bool, folder: String) {
+    init(url: String, wholePlaylist: Bool, folder: String, format: String = "flac") {
         self.url = url
         self.wholePlaylist = wholePlaylist
         self.folder = folder
+        self.format = format
         self.title = url
     }
 
@@ -107,8 +109,8 @@ final class Downloader: ObservableObject {
 
     var hasWork: Bool { jobs.contains { $0.isActive || $0.state == .queued } }
 
-    func add(url: String, wholePlaylist: Bool, folder: String) {
-        enqueue(Job(url: url, wholePlaylist: wholePlaylist, folder: folder))
+    func add(url: String, wholePlaylist: Bool, folder: String, format: String) {
+        enqueue(Job(url: url, wholePlaylist: wholePlaylist, folder: folder, format: format))
     }
 
     /// Retry goes to the top of the list, so it runs after jobs already waiting.
@@ -155,6 +157,7 @@ final class Downloader: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["YT2FLAC_UI"] = "1"
         env["YT2FLAC_DIR"] = job.folder
+        env["YT2FLAC_FORMAT"] = job.format
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe
@@ -240,6 +243,7 @@ final class LinkForm: ObservableObject {
 struct ContentView: View {
     @ObservedObject var dl = Downloader.shared
     @AppStorage("saveFolder") private var folder = NSHomeDirectory() + "/Downloads"
+    @AppStorage("audioFormat") private var format = "flac"
     @ObservedObject private var form = LinkForm.shared
     @FocusState private var linkFocused: Bool
 
@@ -298,7 +302,12 @@ struct ContentView: View {
                 Text(prettyPath(folder)).lineLimit(1).truncationMode(.middle)
                 Button("Change...", action: chooseFolder).buttonStyle(.link)
                 Spacer()
-                Text("Best audio · FLAC").font(.caption).foregroundStyle(.secondary)
+                Picker("", selection: $format) {
+                    Text("FLAC").tag("flac")
+                    Text("MP3 320").tag("mp3")
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .help("FLAC keeps YouTube's best audio with no further loss. MP3 320 kbps plays on anything.")
             }
             .font(.callout)
         }
@@ -373,7 +382,7 @@ struct ContentView: View {
         let url = form.link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard kind.canDownload else { return }
         let whole = kind == .playlist || (kind == .videoInPlaylist && form.wholePlaylist)
-        dl.add(url: url, wholePlaylist: whole, folder: folder)
+        dl.add(url: url, wholePlaylist: whole, folder: folder, format: format)
         form.lastAdded = url
         form.link = ""
         form.wholePlaylist = false
@@ -502,15 +511,17 @@ struct JobRow: View {
         case .queued: return "Waiting"
         case .starting: return job.wholePlaylist ? "Reading the playlist..." : "Starting..."
         case .downloading: return trackPrefix + "Downloading \(Int(job.trackProgress * 100))%" + trackName
-        case .converting: return trackPrefix + "Converting to FLAC" + trackName
+        case .converting: return trackPrefix + "Converting to \(formatName)" + trackName
         case .done:
-            guard job.wholePlaylist else { return "Saved as FLAC" }
+            guard job.wholePlaylist else { return "Saved as \(formatName)" }
             let skipped = job.errors.count
             return "Saved \(job.saved.count) tracks" + (skipped > 0 ? " · \(skipped) could not be saved (hover for why)" : "")
         case .failed(let msg): return msg
         case .cancelled: return "Cancelled"
         }
     }
+
+    private var formatName: String { job.format == "mp3" ? "MP3" : "FLAC" }
 
     private var trackName: String { job.trackTitle.isEmpty ? "" : " · " + job.trackTitle }
 
