@@ -2,6 +2,7 @@
 // install firmware, then clean the Mac helper files off and eject.
 import SwiftUI
 import AppKit
+import os
 
 // MARK: - Playlist files (pure, so the self test can check them)
 
@@ -62,6 +63,46 @@ enum M3U {
         return lines + [entry(rel, like: like)]
     }
 
+    /// A playlist as its header, its entries (each with the comment lines above it) and any trailing lines.
+    static func split(_ lines: [String]) -> (head: [String], entries: [[String]], tail: [String]) {
+        var head: [String] = [], entries: [[String]] = [], pending: [String] = []
+        for line in lines {
+            if line.hasPrefix("#EXTM3U") { head.append(line) }
+            else if isEntry(line) { entries.append(pending + [line]); pending = [] }
+            else { pending.append(line) }
+        }
+        return (head, entries, pending)
+    }
+
+    /// Puts rels in front of entry number `at`. One already listed moves there with its #EXTINF line.
+    /// When a song is listed more than once, only the copy furthest from `at` moves, so none is lost.
+    static func inserting(_ rels: [String], at: Int, in lines: [String], sample: String? = nil) -> [String] {
+        let (head, entries, tail) = split(lines)
+        let like = lines.contains(where: isEntry) ? lines : (sample.map { [$0] } ?? [])
+        var taken = Set<Int>()
+        let moved = rels.map { rel -> [String] in
+            let found = entries.indices.filter { !taken.contains($0) && same(entries[$0].last ?? "", rel) }
+            guard let i = found.max(by: { abs($0 - at) < abs($1 - at) }) else { return [entry(rel, like: like)] }
+            taken.insert(i)
+            return entries[i]
+        }
+        let kept = { (r: Range<Int>) in r.filter { !taken.contains($0) }.map { entries[$0] } }
+        let cut = min(max(0, at), entries.count)
+        return head + (kept(0..<cut) + moved + kept(cut..<entries.count)).flatMap { $0 } + tail
+    }
+
+    /// Drops single entries by place, so another copy of the same song stays. A place that no longer holds rel is left alone.
+    static func removing(entries gone: [(place: Int, rel: String)], from lines: [String]) -> [String] {
+        let (head, entries, tail) = split(lines)
+        let left = entries.enumerated().filter { e in !gone.contains { $0.place == e.offset && same(e.element.last ?? "", $0.rel) } }
+        return head + left.flatMap(\.element) + tail
+    }
+
+    /// Points a playlist at a song's new path, in the style of the old line.
+    static func replacing(_ rel: String, with new: String, in lines: [String]) -> [String] {
+        lines.map { same($0, rel) ? entry(new, like: [$0]) : $0 }
+    }
+
     static func decode(_ data: Data) -> (lines: [String], bom: Bool, crlf: Bool) {
         var text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
         let bom = text.hasPrefix("\u{FEFF}")
@@ -74,8 +115,12 @@ enum M3U {
 
     static func read(_ url: URL) -> [String] { (try? Data(contentsOf: url)).map { decode($0).lines } ?? [] }
 
+    /// Held for every playlist change: copies, moves and deletes edit them off the main thread.
+    static let lock = NSRecursiveLock()
+
     /// Reads, changes and writes a playlist, keeping its line endings and byte order mark.
     static func edit(_ url: URL, _ change: ([String]) -> [String]) throws {
+        lock.lock(); defer { lock.unlock() }
         let (lines, bom, crlf) = decode(try Data(contentsOf: url))
         let new = change(lines)
         guard new != lines else { return }
@@ -169,14 +214,27 @@ struct FirmwareError: Error {
 
 // MARK: - The player
 
-struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64; var artist = "" }
-struct PlayerFolder: Identifiable { let id: URL; let name: String; let songs: [Song] }
+struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64; var tags = TagInfo(); var added = Date.distantPast }
+struct PlayerFolder: Identifiable {
+    let id: URL; let name: String; let songs: [Song]
+    var isRoot = false   // songs lying loose on the card, outside any folder
+    func rel(_ song: Song) -> String { isRoot ? song.name : name + "/" + song.name }
+}
+/// What one copy did: a line to show, plus the card paths of the songs now there.
+struct Sent { let note: String; let rels: [String] }
 struct PendingDelete { let song: Song; let folder: PlayerFolder }
 /// Every copy now queued or running, added together, for the progress bar.
 struct CopyProgress {
     var folder = "", name = "", songs = 0, done = 0, bytes: Int64 = 0, total: Int64 = 0
     var fraction: Double { total > 0 ? min(1, Double(bytes) / Double(total)) : 0 }
 }
+/// Kept apart from Player so only the copy bar redraws as bytes arrive, not the whole song table.
+final class CopyStatus: ObservableObject {
+    static let shared = CopyStatus()
+    @Published var now = CopyProgress()
+}
+/// What the last song table was made from, so it is sorted again only when one of these changes.
+struct RowKey: Equatable { let scan: Int; let folders: [URL]; let search: String; let sort: [KeyPathComparator<SongItem>] }
 struct Drive: Identifiable, Hashable { let id: String; let name: String; let bytes: Int64 }
 /// An M3U file in Playlists/. entries are card paths such as "05 Pop/Song.flac"; sample is one raw line, for style.
 struct Playlist: Identifiable, Hashable {
@@ -193,25 +251,32 @@ final class Player: ObservableObject {
     /// Genre folder new downloads are copied into; empty means do not copy.
     @Published var sendTo: String { didSet { UserDefaults.standard.set(sendTo, forKey: "playerFolder") } }
     @Published private(set) var isMounted = false
-    @Published private(set) var folders: [PlayerFolder] = []
+    @Published private(set) var folders: [PlayerFolder] = [] { didSet { scanCount += 1 } }
+    @Published private(set) var loose: PlayerFolder?   // songs outside any folder, nil when there are none
     @Published private(set) var freeBytes: Int64 = 0
     @Published private(set) var totalBytes: Int64 = 0
     @Published private(set) var drives: [Drive] = []   // every ejectable drive, for firmware
     @Published private(set) var playlists: [Playlist] = []
-    @Published var section: String? = "all"   // sidebar choice: all, folder:<name>, list:<path>, firmware
+    @Published var selectedRows = Set<Int>()   // places chosen in the open playlist
+    @Published var section: String? = "all" { didSet { selectedRows = [] } }   // sidebar choice: all, folder:<name>, list:<path>, firmware
     @Published var pendingPlaylistDelete: Playlist?
     @Published var message = ""
     @Published var busy = false
-    @Published var copying: CopyProgress?   // nil when no songs are being copied
-    var pendingCopies = 0
+    @Published private(set) var isCopying = false
+    var stopFlag = OSAllocatedUnfairLock(initialState: false)   // shared by the copies queued so far
+    private(set) var scanCount = 0
+    var rowCache: (key: RowKey, rows: [SongItem])?
+    var pendingCopies = 0 { didSet { if isCopying != (pendingCopies > 0) { isCopying = pendingCopies > 0 } } }
     static let copyQueue = DispatchQueue(label: "yt2flac.copy", qos: .userInitiated)   // one copy at a time
     private var isScanning = false, scanAgain = false
     private var watcher: FSEventStreamRef?, watched = ""
     @Published var pendingDelete: [PendingDelete] = []   // waiting for the user to confirm
     @Published var search = ""
     @Published var artist: String?   // chosen in the Artists view
+    @Published var album: String?   // chosen in the Albums view
     @Published var selectedSongs = Set<URL>()
-    @Published var songSort = [KeyPathComparator(\SongItem.title)]
+    static let titleOrder = [KeyPathComparator(\SongItem.title)]
+    @Published var songSort = Player.titleOrder
     @Published var firmwareFile: URL?
     @Published var firmwareDrive = ""
     @Published var newestFirmware = ""   // "V5.0.0" once fetched
@@ -227,7 +292,8 @@ final class Player: ObservableObject {
     }
 
     var root: URL { URL(fileURLWithPath: path) }
-    var musicBytes: Int64 { folders.reduce(0) { $0 + $1.songs.reduce(0) { $0 + $1.bytes } } }
+    var allFolders: [PlayerFolder] { folders + (loose.map { [$0] } ?? []) }
+    var musicBytes: Int64 { allFolders.reduce(0) { $0 + $1.songs.reduce(0) { $0 + $1.bytes } } }
 
     /// Fetches the newest firmware from FiiO and picks the file that suits the connected player.
     func fetchNewestFirmware() {
@@ -267,6 +333,7 @@ final class Player: ObservableObject {
                 guard self.root == root else { return }
                 self.isMounted = scan != nil
                 self.watch(scan == nil ? "" : root.path)
+                self.loose = scan.flatMap { $0.loose.songs.isEmpty ? nil : $0.loose }
                 self.folders = scan?.folders ?? []
                 self.playlists = lists
                 self.freeBytes = scan?.free ?? 0
@@ -293,7 +360,7 @@ final class Player: ObservableObject {
 
     // MARK: reading the card
 
-    static func scan(_ root: URL) -> (folders: [PlayerFolder], free: Int64, total: Int64)? {
+    static func scan(_ root: URL) -> (folders: [PlayerFolder], loose: PlayerFolder, free: Int64, total: Int64)? {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue,
@@ -305,20 +372,29 @@ final class Player: ObservableObject {
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
             .map { PlayerFolder(id: $0, name: $0.lastPathComponent, songs: songs(in: $0)) }
         let vals = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
-        return (folders, Int64(vals?.volumeAvailableCapacity ?? 0), Int64(vals?.volumeTotalCapacity ?? 0))
+        let loose = names.filter { !$0.hasPrefix(".") && audio.contains(($0 as NSString).pathExtension.lowercased()) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { song(root.appendingPathComponent($0), name: $0) }
+        return (folders, PlayerFolder(id: root, name: "Loose Songs", songs: loose, isRoot: true), Int64(vals?.volumeAvailableCapacity ?? 0), Int64(vals?.volumeTotalCapacity ?? 0))
     }
 
-    static func songs(in dir: URL) -> [Song] {
-        guard let walk = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey],
+    static func song(_ url: URL, name: String) -> Song {
+        let v = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
+        let size = v?.fileSize ?? 0
+        return Song(id: url, name: name, bytes: Int64(size), tags: Tags.info(url, size: size), added: v?.creationDate ?? .distantPast)
+    }
+
+    static func songs(in dir: URL) -> [Song] { musicFiles(in: dir).map { song($0.url, name: $0.rel) } }
+
+    /// Music files under dir, with their path inside it, in name order. Reads no tags, so it is quick.
+    static func musicFiles(in dir: URL) -> [(url: URL, rel: String)] {
+        guard let walk = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
                                                         options: [.skipsHiddenFiles]) else { return [] }
         let depth = dir.resolvingSymlinksInPath().pathComponents.count   // the walk may hand back resolved paths
-        var out: [Song] = []
+        var out: [(url: URL, rel: String)] = []
         for case let url as URL in walk where audio.contains(url.pathExtension.lowercased()) {
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            out.append(Song(id: url, name: url.resolvingSymlinksInPath().pathComponents.dropFirst(depth).joined(separator: "/"),
-                            bytes: Int64(size), artist: Tags.artist(url, size: size)))
+            out.append((url, url.resolvingSymlinksInPath().pathComponents.dropFirst(depth).joined(separator: "/")))
         }
-        return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return out.sorted { $0.rel.localizedStandardCompare($1.rel) == .orderedAscending }
     }
 
     static func playlists(_ root: URL) -> [URL] {
@@ -340,46 +416,134 @@ final class Player: ObservableObject {
 
     // MARK: changing the card
 
-    /// Copies finished downloads into a folder on the card and puts them at the top of Recently Added.
-    /// Runs on copyQueue. Returns a short line for the download row. onProgress gets the song, the bytes just
-    /// written and whether that song is now finished.
-    static func send(_ files: [String], root: URL, folder: String, subfolder: String?,
-                     onProgress: (String, Int64, Bool) -> Void = { _, _, _ in }) -> String {
+    /// Copies songs into a folder on the card and puts them at the top of Recently Added. Runs on copyQueue.
+    /// replace: a song of the same name is replaced (a repeat download); otherwise both are kept.
+    /// onProgress gets the song, the bytes just written and whether that song is now finished.
+    static func send(_ files: [String], root: URL, folder: String, subfolder: String?, replace: Bool = true,
+                     isStopped: () -> Bool = { false }, onProgress: (String, Int64, Bool) -> Void = { _, _, _ in }) -> Sent {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: root.path) else { return "Player not plugged in, not copied" }
+        guard fm.fileExists(atPath: root.path) else { return Sent(note: "Player not plugged in, not copied", rels: []) }
         var dir = root.appendingPathComponent(folder)
         var rel = folder
         if let sub = subfolder, !sub.isEmpty { dir.appendPathComponent(sub); rel += "/" + sub }
-        var copied: [String] = []
-        var failure: String?
-        do { try fm.createDirectory(at: dir, withIntermediateDirectories: true) } catch {
-            return "Could not copy to the player: \(error.localizedDescription)"
-        }
-        for f in files {
-            let src = URL(fileURLWithPath: f)
-            let dest = dir.appendingPathComponent(src.lastPathComponent)
-            let part = dir.appendingPathComponent(".copying")   // hidden, so a half-copied song is never listed
-            do {
-                try copyBytes(src, to: part) { onProgress(src.lastPathComponent, $0, false) }
-                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                try fm.moveItem(at: part, to: dest)
-                copied.append(rel + "/" + src.lastPathComponent)
-                onProgress(src.lastPathComponent, 0, true)
-            } catch {
-                try? fm.removeItem(at: part)
-                failure = error.localizedDescription
-                break
+        // shortcut: checked once per batch, enough for a card in the user's hand; use openat if others can write to it live
+        var step = root
+        for part in rel.split(separator: "/") {
+            step.appendPathComponent(String(part))
+            if part == ".." || (try? fm.attributesOfItem(atPath: step.path)[.type] as? FileAttributeType) == .typeSymbolicLink {
+                return Sent(note: "Not copied: \(part) on the card is a link to another place", rels: [])
             }
         }
-        if let recent = playlists(root).first(where: { $0.lastPathComponent.lowercased().contains("recently added") }) {
+        do { try fm.createDirectory(at: dir, withIntermediateDirectories: true) } catch {
+            return Sent(note: "Could not copy to the player: \(error.localizedDescription)", rels: [])
+        }
+        var copied: [String] = [], already: [String] = [], failed: [String] = []
+        for f in files where !isStopped() {
+            let src = URL(fileURLWithPath: f), name = src.lastPathComponent
+            var dest = dir.appendingPathComponent(name)
+            let size = Int64((try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            // "Song.flac" taken by a different song becomes "Song 2.flac", or the next free number.
+            var n = 1, isThere = false
+            while !replace, !isThere, fm.fileExists(atPath: dest.path) {
+                isThere = fm.contentsEqual(atPath: src.path, andPath: dest.path)
+                if !isThere { n += 1; dest = dir.appendingPathComponent("\(src.deletingPathExtension().lastPathComponent) \(n).\(src.pathExtension)") }
+            }
+            if isThere {
+                already.append(rel + "/" + dest.lastPathComponent)
+                onProgress(name, size, true)
+                continue
+            }
+            let part = dir.appendingPathComponent(".copying")   // hidden, so a half-copied song is never listed
+            do {
+                let room = try? URL(fileURLWithPath: root.path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+                if let room, size > Int64(room) { throw FirmwareError("not enough space on the card") }
+                try copyBytes(src, to: part) {
+                    if isStopped() { throw CancellationError() }
+                    onProgress(name, $0, false)
+                }
+                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                try fm.moveItem(at: part, to: dest)
+                copied.append(rel + "/" + dest.lastPathComponent)
+                onProgress(name, 0, true)
+            } catch {
+                try? fm.removeItem(at: part)
+                if error is CancellationError { break }
+                failed.append("\(name): \((error as? FirmwareError)?.text ?? error.localizedDescription)")
+                guard fm.fileExists(atPath: root.path) else { break }   // unplugged: the rest would fail too
+            }
+        }
+        if !copied.isEmpty, let recent = playlists(root).first(where: { $0.lastPathComponent.lowercased().contains("recently added") }) {
             try? M3U.edit(recent) { lines in copied.reversed().reduce(lines) { M3U.adding($1, to: $0) } }
         }
-        if let failure { return "Copied \(copied.count) of \(files.count) to the player: \(failure)" }
-        return files.count == 1 ? "On the player in \(folder)" : "\(copied.count) tracks on the player in \(folder)"
+        return Sent(note: note(folder, files.count, copied.count, already.count, failed, stopped: isStopped()), rels: copied + already)
+    }
+
+    static func note(_ folder: String, _ all: Int, _ copied: Int, _ already: Int, _ failed: [String], stopped: Bool) -> String {
+        if stopped && copied + already < all { return "Stopped. Copied \(copied) of \(all) to \(folder)" }
+        if !failed.isEmpty {
+            let more = failed.count > 2 ? "; \(failed.count - 2) more" : ""
+            return "Copied \(copied) of \(all) to \(folder). Could not copy " + failed.prefix(2).joined(separator: "; ") + more
+        }
+        if all == 1 { return already == 1 ? "Already on the player in \(folder)" : "On the player in \(folder)" }
+        return "\(copied) tracks on the player in \(folder)" + (already > 0 ? " · \(already) already there" : "")
+    }
+
+    /// Renames or moves a song on the card. Every playlist follows it.
+    static func relocate(_ rel: String, to new: String, root: URL) throws {
+        let fm = FileManager.default
+        let from = root.appendingPathComponent(rel), to = root.appendingPathComponent(new)
+        guard rel != new else { return }
+        if fm.fileExists(atPath: to.path), rel.lowercased() != new.lowercased() {
+            throw FirmwareError("There is already a \(to.lastPathComponent) in that folder.")
+        }
+        try fm.moveItem(at: from, to: to)
+        for list in playlists(root) { try? M3U.edit(list) { M3U.replacing(rel, with: new, in: $0) } }
+    }
+
+    /// Moves songs into another folder, or renames one when name is given. Waits its turn behind any copy.
+    func relocate(_ rows: [SongItem], folder: String? = nil, name: String? = nil) {
+        let root = self.root
+        let jobs = rows.map { row -> (String, String) in
+            let dir = folder ?? (row.rel as NSString).deletingLastPathComponent
+            let file = name.map { $0 + "." + row.id.pathExtension } ?? row.id.lastPathComponent
+            return (row.rel, dir.isEmpty ? file : dir + "/" + file)
+        }
+        Player.copyQueue.async {
+            var failed: [String] = []
+            for (old, new) in jobs {
+                do { try Player.relocate(old, to: new, root: root) } catch {
+                    failed.append((error as? FirmwareError)?.text ?? error.localizedDescription)
+                }
+            }
+            DispatchQueue.main.async {
+                let done = name != nil ? "Renamed" : "Moved \(jobs.count == 1 ? "1 song" : "\(jobs.count) songs") to \(folder ?? "")"
+                self.message = failed.first ?? done
+                self.selectedSongs = []
+                self.refresh()
+            }
+        }
+    }
+
+    /// A name FAT cards accept, or nil when nothing usable is left.
+    static func cleanName(_ name: String) -> String? {
+        let clean = name.components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|")).joined().trimmingCharacters(in: .whitespaces)
+        return clean.isEmpty || clean.hasPrefix(".") ? nil : clean
+    }
+
+    func newFolder(named name: String) {
+        guard let clean = Player.cleanName(name) else { message = "Give the folder a name."; return }
+        let dir = root.appendingPathComponent(clean)
+        guard !FileManager.default.fileExists(atPath: dir.path) else { message = "There is already a folder called \(clean)."; return }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            message = "Made \(clean)"
+            section = "folder:" + clean
+        } catch { message = "Could not make the folder: \(error.localizedDescription)" }
+        refresh()
     }
 
     /// Copies in 1 MB steps, reporting each. Skips the Mac's write cache, so progress is what the card really holds.
-    static func copyBytes(_ src: URL, to dest: URL, onBytes: (Int64) -> Void) throws {
+    static func copyBytes(_ src: URL, to dest: URL, onBytes: (Int64) throws -> Void) throws {
         let input = try FileHandle(forReadingFrom: src)
         defer { try? input.close() }
         // Always a new file: a link planted on the card must not lead the write to a file elsewhere on the Mac.
@@ -392,7 +556,7 @@ final class Player: ObservableObject {
         while try autoreleasepool(invoking: {
             guard let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
             try output.write(contentsOf: chunk)
-            onBytes(Int64(chunk.count))
+            try onBytes(Int64(chunk.count))
             return true
         }) {}
         try output.synchronize()
@@ -407,16 +571,22 @@ final class Player: ObservableObject {
     }
 
     func delete(_ items: [PendingDelete]) {
-        var failed: [String] = []
-        for p in items {
-            do { try Player.delete(p.song.id, rel: p.folder.name + "/" + p.song.name, root: root) } catch {
-                failed.append("\(p.song.name): \(error.localizedDescription)")
+        let root = self.root
+        message = "Deleting..."
+        Player.copyQueue.async {
+            var failed: [String] = []
+            for p in items {
+                do { try Player.delete(p.song.id, rel: p.folder.rel(p.song), root: root) } catch {
+                    failed.append("\(p.song.name): \(error.localizedDescription)")
+                }
+            }
+            DispatchQueue.main.async {
+                self.message = failed.isEmpty ? (items.count == 1 ? "Deleted \(items[0].song.name)" : "Deleted \(items.count) songs")
+                                              : "Could not delete " + failed.joined(separator: "; ")
+                self.selectedSongs = []
+                self.refresh()
             }
         }
-        message = failed.isEmpty ? (items.count == 1 ? "Deleted \(items[0].song.name)" : "Deleted \(items.count) songs")
-                                 : "Could not delete " + failed.joined(separator: "; ")
-        selectedSongs = []
-        refresh()
     }
 
     /// Removes the ._ files macOS leaves on FAT cards, then ejects. Only ever runs on a drive under /Volumes.
@@ -529,7 +699,7 @@ func playerSelfTest() {
     try! fm.createSymbolicLink(at: root.appendingPathComponent("01 Pop/.copying"), withDestinationURL: outside)
     var sent: Int64 = 0, finished = 0
     for _ in 0..<2 {   // the second copy replaces the first
-        let note = Player.send([src.path], root: root, folder: "01 Pop", subfolder: nil) { sent += $1; finished += $2 ? 1 : 0 }
+        let note = Player.send([src.path], root: root, folder: "01 Pop", subfolder: nil, onProgress: { sent += $1; finished += $2 ? 1 : 0 }).note
         precondition(note == "On the player in 01 Pop")
     }
     precondition(sent == 2 && finished == 2)
@@ -537,13 +707,21 @@ func playerSelfTest() {
     precondition(try! Data(contentsOf: root.appendingPathComponent("01 Pop/a.flac")) == Data("x".utf8))
     precondition(!fm.fileExists(atPath: root.appendingPathComponent("01 Pop/.copying").path))
     precondition(try! String(contentsOf: recent, encoding: .utf8) == "#EXTM3U\r\n../01 Pop/a.flac\r\n../01 Pop/old.flac\r\n")
+    let away = root.appendingPathComponent("Playlists/away")   // stands in for a folder elsewhere on the Mac
+    try! fm.createDirectory(at: away, withIntermediateDirectories: true)
+    try! fm.createSymbolicLink(at: root.appendingPathComponent("01 Pop/Album"), withDestinationURL: away)
+    precondition(Player.send([src.path], root: root, folder: "01 Pop", subfolder: "Album").note.hasPrefix("Not copied"))
+    precondition(try! fm.contentsOfDirectory(atPath: away.path).isEmpty)
+    try! fm.removeItem(at: root.appendingPathComponent("01 Pop/Album"))
+    precondition(Player.send([src.path], root: root, folder: "01 Pop", subfolder: "Real").note == "On the player in 01 Pop")
+    try! Player.delete(root.appendingPathComponent("01 Pop/Real/a.flac"), rel: "01 Pop/Real/a.flac", root: root)
     let scanned = Player.scan(root)!.folders
     precondition(scanned.map(\.name) == ["01 Pop"] && scanned[0].songs.map(\.name) == ["a.flac"])
 
     try! Player.delete(scanned[0].songs[0].id, rel: "01 Pop/a.flac", root: root)
     precondition(Player.scan(root)!.folders[0].songs.isEmpty)
     precondition(try! String(contentsOf: recent, encoding: .utf8) == "#EXTM3U\r\n../01 Pop/old.flac\r\n")
-    precondition(Player.send([src.path], root: root.appendingPathComponent("gone"), folder: "x", subfolder: nil).contains("not plugged in"))
+    precondition(Player.send([src.path], root: root.appendingPathComponent("gone"), folder: "x", subfolder: nil).note.contains("not plugged in"))
     precondition(Player.cleanAndEject("/Users").ok == false)
 
     // Playlists: append once, copy another playlist's style when empty, make and read back.
@@ -563,7 +741,7 @@ func playerSelfTest() {
     // Artist tags: reading a Vorbis comment block, then splitting a tag into artists.
     let comment = Array(be(0, 0)) + [3, 0, 0, 0] + Array("abc".utf8) + [2, 0, 0, 0]
         + [9, 0, 0, 0] + Array("TITLE=Ab!".utf8) + [14, 0, 0, 0] + Array("artist=Junoon!".utf8)
-    precondition(Tags.vorbisArtist(Data(comment)) == "Junoon!")
+    precondition(Tags.vorbisFields(Data(comment))["ARTIST"] == ["Junoon!"])
     precondition(Tags.artists(in: "A.R. Rahman, Arijit Singh") == ["A.R. Rahman", "Arijit Singh"])
     precondition(Tags.artists(in: "Zain Ali & Zohaib Ali") == ["Zain Ali & Zohaib Ali"])
     precondition(Tags.artists(in: "Bally Sagoo feat. Malkit Singh") == ["Bally Sagoo", "Malkit Singh"])
@@ -586,5 +764,49 @@ func playerSelfTest() {
     let groups = Player.dropGroups([root.appendingPathComponent("drop/loose.mp3"), drop, root.appendingPathComponent("drop/x.txt")])
     precondition(groups.count == 2 && groups[0].subfolder == nil && groups[0].files.count == 1)
     precondition(groups[1].subfolder == "Album" && groups[1].files.map { ($0 as NSString).lastPathComponent } == ["1.flac"])
+    // An album with two discs that share file names keeps both. A bad file does not stop the rest.
+    for d in ["Disc 1", "Disc 2"] {
+        try! fm.createDirectory(at: root.appendingPathComponent("drop/Set/" + d), withIntermediateDirectories: true)
+        try! Data(d.utf8).write(to: root.appendingPathComponent("drop/Set/\(d)/01.flac"))
+    }
+    let discs = Player.dropGroups([root.appendingPathComponent("drop/Set")])
+    precondition(discs.map(\.subfolder) == ["Set/Disc 1", "Set/Disc 2"])
+    let one = root.appendingPathComponent("drop/Set/Disc 1/01.flac").path, two = root.appendingPathComponent("drop/Set/Disc 2/01.flac").path
+    let mixed = Player.send(["/nowhere/bad.flac", one], root: root, folder: "02 Mix", subfolder: nil, replace: false)
+    precondition(mixed.rels == ["02 Mix/01.flac"] && mixed.note.hasPrefix("Copied 1 of 2 to 02 Mix. Could not copy bad.flac"))
+    precondition(Player.send([one], root: root, folder: "02 Mix", subfolder: nil, replace: false).note == "Already on the player in 02 Mix")
+    precondition(Player.send([two], root: root, folder: "02 Mix", subfolder: nil, replace: false).rels == ["02 Mix/01 2.flac"])
+    precondition(Player.send([two], root: root, folder: "02 Mix", subfolder: nil, replace: false).rels == ["02 Mix/01 2.flac"])   // no "01 3"
+    precondition(try! String(contentsOf: root.appendingPathComponent("02 Mix/01.flac"), encoding: .utf8) == "Disc 1")
+    let halted = Player.send([one], root: root, folder: "02 Mix", subfolder: "Stop", isStopped: { true })
+    precondition(halted.rels.isEmpty && halted.note.hasPrefix("Stopped"))
+
+    // Rename: the file moves and playlists follow. A name in use is refused.
+    try! M3U.edit(recent) { _ in ["#EXTM3U", "../02 Mix/01.flac"] }
+    try! Player.relocate("02 Mix/01.flac", to: "01 Pop/First.flac", root: root)
+    precondition(M3U.read(recent) == ["#EXTM3U", "../01 Pop/First.flac"])
+    precondition((try? Player.relocate("02 Mix/01 2.flac", to: "01 Pop/First.flac", root: root)) == nil)
+    precondition(Player.scan(root)!.loose.songs.map(\.name) == ["a.flac"])   // loose on the card
+    precondition(Player.cleanName(" AC/DC: Live? ") == "ACDC Live" && Player.cleanName("..") == nil)
+
+    // Playlist order: a drop moves songs with their #EXTINF line or adds new ones there.
+    let order = ["#EXTM3U", "../a.mp3", "#EXTINF:1,B", "../b.mp3", "../c.mp3"]
+    precondition(M3U.inserting(["b.mp3"], at: 0, in: order) == ["#EXTM3U", "#EXTINF:1,B", "../b.mp3", "../a.mp3", "../c.mp3"])
+    precondition(M3U.inserting(["a.mp3"], at: 3, in: order) == ["#EXTM3U", "#EXTINF:1,B", "../b.mp3", "../c.mp3", "../a.mp3"])
+    precondition(M3U.inserting(["n.mp3"], at: 1, in: order)[2] == "../n.mp3")
+    let twice = ["#EXTM3U", "../a.mp3", "../b.mp3", "../a.mp3"]
+    precondition(M3U.inserting(["a.mp3"], at: 0, in: twice) == ["#EXTM3U", "../a.mp3", "../a.mp3", "../b.mp3"])
+    precondition(M3U.removing(entries: [(2, "a.mp3")], from: twice) == ["#EXTM3U", "../a.mp3", "../b.mp3"])
+    precondition(M3U.removing(entries: [(1, "a.mp3")], from: twice) == twice)
+    let shared = root.appendingPathComponent("Playlists/shared.m3u")
+    try! Data("#EXTM3U\n".utf8).write(to: shared)
+    DispatchQueue.concurrentPerform(iterations: 40) { i in try! M3U.edit(shared) { M3U.appending("\(i).mp3", to: $0) } }
+    precondition(M3U.read(shared).filter(M3U.isEntry).count == 40)   // no edit lost
+    let urls = (0..<20).map { URL(fileURLWithPath: "/\($0)") }
+    let mix = NowPlaying.shuffled(urls, first: 7)
+    precondition(mix[0] == urls[7] && Set(mix) == Set(urls) && mix.count == 20)
+    var info = [UInt8](repeating: 0, count: 34)
+    (info[10], info[11], info[12], info[15], info[16], info[17]) = (0x0A, 0xC4, 0x42, 0x06, 0xBA, 0xA8)   // 44,100 Hz, 441,000 samples
+    precondition(Tags.seconds(streamInfo: Data(info)) == 10)
     precondition(Artwork.flacPicture(Data(flac.prefix(60))) == nil && Artwork.flacPicture(Data("nope".utf8)) == nil)
 }

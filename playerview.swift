@@ -13,7 +13,7 @@ struct PlayerView: View {
             VStack(spacing: 0) {
                 detail.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                if let c = player.copying { copyBar(c); Divider() }
+                if player.isCopying { CopyBar(); Divider() }
                 NowPlayingBar(now: now)
                 Divider()
                 statusBar
@@ -23,7 +23,7 @@ struct PlayerView: View {
         .toolbar {
             ToolbarItem {
                 Button { now.stop(); player.cleanAndEjectCard() } label: { Label("Clean and Eject", systemImage: "eject") }
-                    .disabled(!player.isMounted || player.busy || player.copying != nil)
+                    .disabled(!player.isMounted || player.busy || player.isCopying)
                     .help("Removes the ._ files macOS leaves on the card, then ejects it")
             }
         }
@@ -68,15 +68,32 @@ struct PlayerView: View {
             Section("Library") {
                 Label("All Songs", systemImage: "music.note").tag("all")
                 Label("Artists", systemImage: "music.mic").tag("artists")
+                Label("Albums", systemImage: "square.stack").tag("albums")
+                if let loose = player.loose {
+                    Label(loose.name, systemImage: "music.note").badge(loose.songs.count).tag("loose")
+                }
+            }
+            Section {
                 ForEach(player.folders) { f in
                     Label(f.name, systemImage: "folder").badge(f.songs.count).tag("folder:" + f.name)
-                        .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
+                        .dropDestination(for: URL.self) { urls, _ in dropOnFolder(urls, f.name); return true }
+                }
+            } header: {
+                HStack {
+                    Text("Folders")
+                    Spacer()
+                    Button { if let n = askName("New Folder", "It is made on the card.", button: "Create") { player.newFolder(named: n) } } label: { Image(systemName: "plus") }
+                        .buttonStyle(.borderless).help("New Folder").disabled(!player.isMounted)
                 }
             }
             Section {
                 ForEach(player.playlists) { list in
                     Label(list.name, systemImage: "music.note.list").badge(list.entries.count).tag("list:" + list.id.path)
-                        .dropDestination(for: URL.self) { urls, _ in player.addDropped(urls, to: list); return true }
+                        .dropDestination(for: URL.self) { urls, _ in dropOnPlaylist(urls, list); return true }
+                        .contextMenu {
+                            Button("Rename...") { rename(list) }
+                            Button("Delete Playlist...") { player.pendingPlaylistDelete = list }
+                        }
                 }
             } header: {
                 HStack {
@@ -127,32 +144,24 @@ struct PlayerView: View {
         } else if section.hasPrefix("list:"), let list = player.playlists.first(where: { "list:" + $0.id.path == section }) {
             playlistDetail(list)
         } else if section == "artists" {
-            artistsView
+            groupedView(choice: $player.artist, icon: "music.mic", names: \.artists)
+                .dropDestination(for: URL.self) { urls, _ in askFolder(for: urls); return true }
+        } else if section == "albums" {
+            groupedView(choice: $player.album, icon: "square.stack", names: { [$0.album] }, byTrack: true)
+                .dropDestination(for: URL.self) { urls, _ in askFolder(for: urls); return true }
+        } else if section == "loose", let loose = player.loose {
+            songList(title: loose.name, folders: [loose], showBar: false)
                 .dropDestination(for: URL.self) { urls, _ in askFolder(for: urls); return true }
         } else if section.hasPrefix("folder:"), let f = player.folders.first(where: { "folder:" + $0.name == section }) {
             songList(title: f.name, folders: [f], showBar: false)
                 .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
         } else {
-            songList(title: "All Songs", folders: player.folders, showBar: true)
+            songList(title: "All Songs", folders: player.allFolders, showBar: true)
                 .dropDestination(for: URL.self) { urls, _ in askFolder(for: urls); return true }
         }
     }
 
-    /// Which song is being copied, where it is going and how far along the whole batch is.
-    private func copyBar(_ c: CopyProgress) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Copying \(min(c.done + 1, c.songs)) of \(c.songs) to \(c.folder)").font(.headline)
-                Spacer()
-                Text("\(Int(c.fraction * 100))%").font(.headline).monospacedDigit()
-            }
-            ProgressView(value: c.fraction).accessibilityLabel("Copying to the player")
-            Text(c.name.isEmpty ? "Starting..." : c.name).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-    }
-
-    private func header(_ title: String, _ subtitle: String, play: (() -> Void)?) -> some View {
+    private func header(_ title: String, _ subtitle: String, play: (() -> Void)?, shuffle: (() -> Void)? = nil) -> some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.largeTitle.bold())
@@ -163,44 +172,54 @@ struct PlayerView: View {
                 Button(action: play) { Label("Play", systemImage: "play.fill") }
                     .buttonStyle(.borderedProminent).controlSize(.large)
             }
+            if let shuffle {
+                Button(action: shuffle) { Label("Shuffle", systemImage: "shuffle") }.controlSize(.large)
+            }
         }
         .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 10)
     }
 
     /// Rows for the song table: every song in these folders that matches the search, in the chosen order.
+    /// Kept until the card, the search or the order changes, as sorting a big card takes a while.
     private func items(_ folders: [PlayerFolder]) -> [SongItem] {
         let q = player.search.trimmingCharacters(in: .whitespaces).lowercased()
-        return folders.flatMap { f in f.songs.map { SongItem(song: $0, folder: f) } }
-            .filter { q.isEmpty || $0.title.lowercased().contains(q) || $0.folderName.lowercased().contains(q)
-                || $0.artist.lowercased().contains(q) }
+        let key = RowKey(scan: player.scanCount, folders: folders.map(\.id), search: q, sort: player.songSort)
+        if let kept = player.rowCache, kept.key == key { return kept.rows }
+        let rows = folders.flatMap { f in f.songs.map { SongItem(song: $0, folder: f) } }
+            .filter { row in q.isEmpty || [row.title, row.folderName, row.artist, row.album].contains { $0.lowercased().contains(q) } }
             .sorted(using: player.songSort)
+        player.rowCache = (key, rows)
+        return rows
     }
 
-    /// Artists down the left like Music, their songs on the right. A song by two artists shows under both.
-    private var artistsView: some View {
-        let all = items(player.folders)
-        var count: [String: Int] = [:]
-        for row in all { for a in Tags.artists(in: row.song.artist) { count[a, default: 0] += 1 } }
-        let names = count.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        let chosen = player.artist.flatMap { count[$0] == nil ? nil : $0 } ?? names.first
+    /// Artists or albums down the left like Music, their songs on the right. A song by two artists shows under both.
+    private func groupedView(choice: Binding<String?>, icon: String, names: (SongItem) -> [String], byTrack: Bool = false) -> some View {
+        let all = items(player.allFolders)
+        var groups: [String: [SongItem]] = [:]
+        for row in all { for n in names(row) { groups[n, default: []].append(row) } }
+        let sorted = groups.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let chosen = choice.wrappedValue.flatMap { groups[$0] == nil ? nil : $0 } ?? sorted.first
+        var rows = chosen.flatMap { groups[$0] } ?? []
+        // Album order until a column header is clicked.
+        if byTrack && player.songSort == Player.titleOrder { rows.sort { ($0.song.tags.track, $0.rel) < ($1.song.tags.track, $1.rel) } }
         return HStack(spacing: 0) {
-            List(selection: $player.artist) {
-                ForEach(names, id: \.self) { name in
+            List(selection: Binding(get: { chosen }, set: { choice.wrappedValue = $0 })) {
+                ForEach(sorted, id: \.self) { name in
                     HStack {
                         Text(name).lineLimit(1)
                         Spacer()
-                        Text("\(count[name] ?? 0)").foregroundStyle(.secondary).monospacedDigit()
+                        Text("\(groups[name]?.count ?? 0)").foregroundStyle(.secondary).monospacedDigit()
                     }
                     .tag(Optional(name))
                 }
             }
             .listStyle(.inset)
-            .frame(width: 240)
+            .frame(width: 220)
             Divider()
             if let chosen {
-                songTable(title: chosen, rows: all.filter { Tags.artists(in: $0.song.artist).contains(chosen) }, showBar: false)
+                songTable(title: chosen, rows: rows, showBar: false)
             } else {
-                ContentUnavailableView("No artists", systemImage: "music.mic")
+                ContentUnavailableView("No songs", systemImage: icon)
             }
         }
     }
@@ -212,8 +231,8 @@ struct PlayerView: View {
     private func songTable(title: String, rows: [SongItem], showBar: Bool) -> some View {
         let urls = rows.map(\.id)
         return VStack(spacing: 0) {
-            header(title, "\(rows.count) songs · \(bytes(rows.reduce(0) { $0 + $1.bytes }))",
-                   play: rows.isEmpty ? nil : { now.play(urls, at: 0) })
+            header(title, "\(rows.count) songs · \(lengthText(rows.reduce(0) { $0 + $1.seconds })) · \(bytes(rows.reduce(0) { $0 + $1.bytes }))",
+                   play: rows.isEmpty ? nil : { now.play(urls, at: 0) }, shuffle: rows.isEmpty ? nil : { shufflePlay(urls) })
             if showBar {
                 StorageBar(music: player.musicBytes, total: player.totalBytes, free: player.freeBytes, compact: false)
                     .padding(.horizontal, 20).padding(.bottom, 10)
@@ -226,9 +245,12 @@ struct PlayerView: View {
                         Text(row.title).fontWeight(now.current == row.id ? .semibold : .regular)
                     }
                 }
-                .width(min: 220, ideal: 380)
-                TableColumn("Artist", value: \.artist).width(min: 120, ideal: 170)
-                TableColumn("Folder", value: \.folderName).width(min: 120, ideal: 170)
+                .width(min: 200, ideal: 320)
+                TableColumn("Time", value: \.seconds) { row in Text(row.seconds > 0 ? timeText(row.seconds) : "").monospacedDigit() }.width(min: 44, ideal: 50, max: 70)
+                TableColumn("Artist", value: \.artist).width(min: 100, ideal: 150)
+                TableColumn("Album", value: \.album).width(min: 100, ideal: 150)
+                TableColumn("Folder", value: \.folderName).width(min: 90, ideal: 120)
+                TableColumn("Added", value: \.added) { row in Text(row.added, format: .dateTime.day().month().year()) }.width(min: 80, ideal: 95, max: 120)
                 TableColumn("Kind", value: \.kind).width(min: 40, ideal: 48, max: 60)
                 TableColumn("Size", value: \.bytes) { row in Text(bytes(row.bytes)).monospacedDigit() }.width(min: 60, ideal: 70, max: 90)
             } rows: {
@@ -248,6 +270,7 @@ struct PlayerView: View {
         let chosen = rows.filter { ids.contains($0.id) }
         if !chosen.isEmpty {
             Button("Play") { if let i = urls.firstIndex(where: ids.contains) { now.play(urls, at: i) } }
+            Button("Play Next") { now.playNext(chosen.map(\.id)) }
             Menu("Add to Playlist") {
                 ForEach(player.playlists) { list in
                     Button(list.name) { chosen.forEach { player.add($0.rel, to: list) } }
@@ -255,6 +278,10 @@ struct PlayerView: View {
                 if !player.playlists.isEmpty { Divider() }
                 Button("New Playlist...") { askNewPlaylist(adding: chosen.map(\.rel)) }
             }
+            Menu("Move to Folder") {
+                ForEach(player.folders) { f in Button(f.name) { move(chosen, to: f.name) } }
+            }
+            if chosen.count == 1 { Button("Rename...") { rename(chosen[0]) } }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(chosen.map(\.id)) }
             Divider()
             Button(chosen.count == 1 ? "Delete from Player..." : "Delete \(chosen.count) Songs from Player...") {
@@ -275,16 +302,16 @@ struct PlayerView: View {
         let urls = rows.map(\.url)
         return VStack(spacing: 0) {
             HStack {
-                header(list.name, "\(list.entries.count) songs", play: rows.isEmpty ? nil : { now.play(urls, at: 0) })
+                header(list.name, "\(list.entries.count) songs", play: rows.isEmpty ? nil : { now.play(urls, at: 0) }, shuffle: rows.isEmpty ? nil : { shufflePlay(urls) })
                 Button(role: .destructive) { player.pendingPlaylistDelete = list } label: { Image(systemName: "trash") }
                     .buttonStyle(.borderless).help("Delete this playlist").padding(.trailing, 20)
             }
             if list.entries.isEmpty {
                 ContentUnavailableView("Empty playlist", systemImage: "music.note.list",
-                                       description: Text("Drag songs here from All Songs, or right-click them and choose Add to Playlist."))
-                    .dropDestination(for: URL.self) { urls, _ in player.addDropped(urls, to: list); return true }
+                                       description: Text("Drag songs here, or right-click them and choose Add to Playlist."))
+                    .dropDestination(for: URL.self) { urls, _ in dropOnPlaylist(urls, list); return true }
             } else {
-                Table(rows) {
+                Table(of: PlaylistRow.self, selection: $player.selectedRows) {
                     TableColumn("#") { row in Text("\(row.number)").foregroundStyle(.secondary).monospacedDigit() }.width(32)
                     TableColumn("Title") { row in
                         HStack(spacing: 8) {
@@ -298,13 +325,20 @@ struct PlayerView: View {
                         Text(row.there ? row.url.deletingLastPathComponent().lastPathComponent : "Not on the card")
                             .foregroundStyle(row.there ? Color.primary : Color.orange)
                     }
+                } rows: {
+                    // Drag a row to change the order. While searching the places shown are not the real ones, so drops go last.
+                    ForEach(rows) { row in TableRow(row).draggable(row.url) }
+                        .dropDestination(for: URL.self) { at, urls in dropOnPlaylist(urls, list, at: q.isEmpty ? at : list.entries.count) }
                 }
                 .contextMenu(forSelectionType: PlaylistRow.ID.self) { ids in
                     Button("Play") { if let i = rows.firstIndex(where: { ids.contains($0.id) }) { now.play(urls, at: i) } }
-                    Button("Remove from \(list.name)") { rows.filter { ids.contains($0.id) }.forEach { player.remove($0.rel, from: list) } }
+                    Button("Play Next") { now.playNext(rows.filter { ids.contains($0.id) }.map(\.url)) }
+                    Button("Move to Top") { player.insert(rows.filter { ids.contains($0.id) }.map(\.url), in: list, at: 0) }
+                    Button("Remove from \(list.name)") { player.remove(rows.filter { ids.contains($0.id) }, from: list) }
                 } primaryAction: { ids in
                     if let i = rows.firstIndex(where: { ids.contains($0.id) && $0.there }) { now.play(urls, at: i) }
                 }
+                .onDeleteCommand { player.remove(rows.filter { player.selectedRows.contains($0.id) }, from: list) }
             }
         }
     }
@@ -360,7 +394,6 @@ struct PlayerView: View {
     }
 
     private var statusText: String {
-        if !now.problem.isEmpty { return now.problem }
         if !player.message.isEmpty { return player.message }
         return "Battery charge and health show on the player only: it does not report them over USB."
     }
@@ -368,27 +401,69 @@ struct PlayerView: View {
     // MARK: actions
 
     /// Asks for a name. An NSAlert keeps the text field out of SwiftUI state, which these tools cannot compile.
+    private func askName(_ title: String, _ info: String, value: String = "", button: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        let field = NSTextField(string: value)
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        field.placeholderString = "Name"
+        alert.accessoryView = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+    }
+
+    private func rename(_ list: Playlist) {
+        if let n = askName("Rename Playlist", "Its songs stay as they are.", value: list.name, button: "Rename") { player.renamePlaylist(list, to: n) }
+    }
+
+    private func rename(_ row: SongItem) {
+        guard let n = askName("Rename Song", "This changes the file name on the card. Playlists follow it.", value: row.title, button: "Rename") else { return }
+        guard let clean = Player.cleanName(n) else { player.message = "Give the song a name."; return }
+        if row.id == now.current { now.stop() }
+        player.relocate([row], name: clean)
+    }
+
+    private func move(_ rows: [SongItem], to folder: String) {
+        if rows.contains(where: { $0.id == now.current }) { now.stop() }
+        player.relocate(rows, folder: folder)
+    }
+
+    private func shufflePlay(_ urls: [URL]) {
+        now.isShuffled = true
+        now.play(urls, at: Int.random(in: urls.indices))
+    }
+
+    /// Songs from the Mac are copied in. Songs already on the card move to the folder, as in Finder.
+    private func dropOnFolder(_ urls: [URL], _ folder: String) {
+        let ids = Set(urls.map(\.standardizedFileURL.path))
+        let rows = player.allFolders.flatMap { f in f.songs.map { SongItem(song: $0, folder: f) } }
+            .filter { ids.contains($0.id.standardizedFileURL.path) && $0.folderName != folder }
+        if !rows.isEmpty { move(rows, to: folder) }
+        if rows.count < urls.count { player.importFiles(urls, into: folder) }
+    }
+
+    /// Songs on the card go straight into the playlist. Songs from the Mac are copied to a folder first.
+    private func dropOnPlaylist(_ urls: [URL], _ list: Playlist, at index: Int? = nil) {
+        if let index { player.insert(urls, in: list, at: index) } else { player.addDropped(urls, to: list) }
+        askFolder(for: urls, addTo: list)
+    }
+
     private func askNewPlaylist() { askNewPlaylist(adding: []) }
 
     private func askNewPlaylist(adding rels: [String]) {
-        let alert = NSAlert()
-        alert.messageText = "New Playlist"
-        alert.informativeText = "It is saved in the Playlists folder on the card."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.placeholderString = "Playlist name"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Create")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard let made = player.newPlaylist(named: field.stringValue) else { return }
+        guard let name = askName("New Playlist", "It is saved in the Playlists folder on the card.", button: "Create") else { return }
+        guard let made = player.newPlaylist(named: name) else { return }
         // Appended one by one against the file, so each add sees the songs before it.
         for rel in rels { player.add(rel, to: Player.readPlaylists(player.root).first { $0.id == made.id } ?? made) }
     }
 
-    /// Songs dropped on All Songs or Artists have no folder yet, so ask for one.
-    private func askFolder(for urls: [URL]) {
-        guard urls.contains(where: { Player.cardPath(of: $0, root: player.root) == nil }), !player.folders.isEmpty else { return }
+    /// Songs dropped on All Songs, Artists, Albums or a playlist have no folder yet, so ask for one.
+    private func askFolder(for urls: [URL], addTo list: Playlist? = nil) {
+        guard urls.contains(where: { Player.cardPath(of: $0, root: player.root) == nil }) else { return }
+        guard !player.folders.isEmpty else { player.message = "Make a folder on the card first: press + next to Folders."; return }
         DispatchQueue.main.async {   // let the drop finish before the alert takes over
             let alert = NSAlert()
             alert.messageText = "Copy to which folder?"
@@ -399,7 +474,7 @@ struct PlayerView: View {
             alert.addButton(withTitle: "Copy")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn, let folder = menu.titleOfSelectedItem else { return }
-            player.importFiles(urls, into: folder)
+            player.importFiles(urls, into: folder, addTo: list)
         }
     }
 
@@ -423,6 +498,30 @@ struct PlayerView: View {
     }
 }
 
+// MARK: - Copying
+
+/// Which song is being copied, where it is going and how far along the whole batch is.
+struct CopyBar: View {
+    @ObservedObject var status = CopyStatus.shared
+
+    var body: some View {
+        let c = status.now
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(c.songs == 0 ? "Stopping..." : "Copying \(min(c.done + 1, c.songs)) of \(c.songs) to \(c.folder)").font(.headline).lineLimit(1)
+                Spacer()
+                Text("\(Int(c.fraction * 100))%").font(.headline).monospacedDigit()
+                Button { Player.shared.stopCopying() } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help("Stop copying. Songs already copied stay.").accessibilityLabel("Stop copying")
+            }
+            ProgressView(value: c.fraction).accessibilityLabel("Copying to the player")
+            Text(c.name.isEmpty ? "Starting..." : c.name).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+}
+
 // MARK: - Now playing
 
 struct NowPlayingBar: View {
@@ -439,10 +538,16 @@ struct NowPlayingBar: View {
                 }
             }
             .frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 6))
+            toggle("shuffle", "Shuffle", on: now.isShuffled) { now.isShuffled.toggle() }
             Button(action: now.previous) { Image(systemName: "backward.fill") }
+                .keyboardShortcut(.leftArrow, modifiers: .command).help("Previous")
             Button(action: now.toggle) { Image(systemName: now.isPlaying ? "pause.fill" : "play.fill").font(.title2) }
                 .keyboardShortcut(.space, modifiers: [])
             Button(action: now.next) { Image(systemName: "forward.fill") }
+                .keyboardShortcut(.rightArrow, modifiers: .command).help("Next")
+            toggle(now.repeats == .one ? "repeat.1" : "repeat", "Repeat", on: now.repeats != .off) {
+                now.repeats = NowPlaying.Repeat(rawValue: (now.repeats.rawValue + 1) % 3) ?? .off
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(now.current == nil ? "Not playing" : now.title).lineLimit(1).font(.callout.weight(.medium))
                 if now.current != nil {
@@ -456,10 +561,32 @@ struct NowPlayingBar: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            upNext
+            Slider(value: $now.volume, in: 0...1) { Text("Volume") } minimumValueLabel: { Image(systemName: "speaker.fill") }
+                maximumValueLabel: { Image(systemName: "speaker.wave.3.fill") }
+                .labelsHidden().controlSize(.mini).frame(width: 110).foregroundStyle(.secondary)
         }
         .buttonStyle(.borderless)
-        .disabled(now.queue.isEmpty)
         .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    /// The next songs in the queue. Choosing one jumps to it.
+    private var upNext: some View {
+        let next = Array(now.queue.enumerated().dropFirst(now.index + 1).prefix(25))
+        return Menu {
+            Section("Up Next") {
+                ForEach(next, id: \.offset) { i, url in
+                    Button(url.deletingPathExtension().lastPathComponent) { now.jump(to: i) }
+                }
+            }
+        } label: { Image(systemName: "list.bullet") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .disabled(next.isEmpty).help("Up Next").accessibilityLabel("Up Next")
+    }
+
+    private func toggle(_ icon: String, _ name: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon).foregroundStyle(on ? Color.accentColor : .secondary) }
+            .help(name).accessibilityLabel(name).accessibilityValue(on ? "On" : "Off")
     }
 }
 
@@ -515,10 +642,20 @@ struct SongItem: Identifiable {
     var id: URL { song.id }
     var title: String { song.id.deletingPathExtension().lastPathComponent }
     var folderName: String { folder.name }
-    var artist: String { song.artist.isEmpty ? "Unknown Artist" : song.artist }
+    var artist: String { song.tags.artist.isEmpty ? "Unknown Artist" : song.tags.artist }
+    var artists: [String] { Tags.artists(in: song.tags.artist) }
+    var album: String { song.tags.album.isEmpty ? "Unknown Album" : song.tags.album }
+    var seconds: Double { song.tags.seconds }
+    var added: Date { song.added }
     var kind: String { song.id.pathExtension.uppercased() }
     var bytes: Int64 { song.bytes }
-    var rel: String { folder.name + "/" + song.name }
+    var rel: String { folder.rel(song) }
+}
+
+/// "42 min" or "3 hr 5 min", as Music shows under a playlist.
+func lengthText(_ seconds: Double) -> String {
+    let m = Int(seconds / 60)
+    return m < 60 ? "\(m) min" : "\(m / 60) hr \(m % 60) min"
 }
 
 struct PlaylistRow: Identifiable {

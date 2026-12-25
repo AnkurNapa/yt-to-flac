@@ -220,7 +220,7 @@ extension Downloader {
         let files = job.saved
         let sub = job.wholePlaylist ? URL(fileURLWithPath: first).deletingLastPathComponent().lastPathComponent : nil
         job.playerNote = "Copying to the player..."
-        Player.shared.copy([(sub, files)], into: folder) { job.playerNote = $0.joined(separator: " · ") }
+        Player.shared.copy([(sub, files)], into: folder, replace: true) { job.playerNote = $0.map(\.note).joined(separator: " · ") }
     }
 }
 
@@ -583,11 +583,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard Downloader.shared.hasWork else { return .terminateNow }
+        let isCopying = Player.shared.isCopying
+        guard Downloader.shared.hasWork || isCopying else { return .terminateNow }
         let alert = NSAlert()
-        alert.messageText = "Downloads are still running"
+        alert.messageText = isCopying ? "Songs are still being copied to the player" : "Downloads are still running"
         alert.informativeText = "Quitting stops them. Finished files are kept."
-        alert.addButton(withTitle: "Keep Downloading")
+        alert.addButton(withTitle: "Keep Going")
         alert.addButton(withTitle: "Quit")
         return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
