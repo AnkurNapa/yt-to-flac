@@ -445,7 +445,7 @@ final class Player: ObservableObject {
             // "Song.flac" taken by a different song becomes "Song 2.flac", or the next free number.
             var n = 1, isThere = false
             while !replace, !isThere, fm.fileExists(atPath: dest.path) {
-                isThere = fm.contentsEqual(atPath: src.path, andPath: dest.path)
+                isThere = sameSong(src, dest)
                 if !isThere { n += 1; dest = dir.appendingPathComponent("\(src.deletingPathExtension().lastPathComponent) \(n).\(src.pathExtension)") }
             }
             if isThere {
@@ -540,6 +540,20 @@ final class Player: ObservableObject {
             section = "folder:" + clean
         } catch { message = "Could not make the folder: \(error.localizedDescription)" }
         refresh()
+    }
+
+    /// Same size, first megabyte and last megabyte. FileManager's contentsEqual reads in 8 KB pieces, which takes
+    /// minutes a song over the player's USB link.
+    /// shortcut: the middle is not read, compare it all if two versions of a song ever differ only there
+    static func sameSong(_ a: URL, _ b: URL) -> Bool {
+        func size(_ u: URL) -> Int? { (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue }
+        guard let n = size(a), n == size(b), let x = try? FileHandle(forReadingFrom: a), let y = try? FileHandle(forReadingFrom: b) else { return false }
+        defer { try? x.close(); try? y.close() }
+        for at in Set([0, max(0, n - (1 << 20))]) {
+            guard (try? x.seek(toOffset: UInt64(at))) != nil, (try? y.seek(toOffset: UInt64(at))) != nil,
+                  let p = try? x.read(upToCount: 1 << 20) ?? Data(), let q = try? y.read(upToCount: 1 << 20) ?? Data(), p == q else { return false }
+        }
+        return true
     }
 
     /// Copies in 1 MB steps, reporting each. Skips the Mac's write cache, so progress is what the card really holds.
@@ -780,6 +794,14 @@ func playerSelfTest() {
     precondition(try! String(contentsOf: root.appendingPathComponent("02 Mix/01.flac"), encoding: .utf8) == "Disc 1")
     let halted = Player.send([one], root: root, folder: "02 Mix", subfolder: "Stop", isStopped: { true })
     precondition(halted.rels.isEmpty && halted.note.hasPrefix("Stopped"))
+
+    var long = Data(count: 3 << 20)
+    let l1 = root.appendingPathComponent("drop/l1.flac"), l2 = root.appendingPathComponent("drop/l2.flac")
+    try! long.write(to: l1); try! long.write(to: l2)
+    precondition(Player.sameSong(l1, l2))
+    long[long.count - 1] = 1
+    try! long.write(to: l2)
+    precondition(!Player.sameSong(l1, l2) && !Player.sameSong(l1, src) && !Player.sameSong(l1, root))
 
     // Rename: the file moves and playlists follow. A name in use is refused.
     try! M3U.edit(recent) { _ in ["#EXTM3U", "../02 Mix/01.flac"] }
