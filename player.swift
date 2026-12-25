@@ -172,6 +172,11 @@ struct FirmwareError: Error {
 struct Song: Identifiable { let id: URL; let name: String; let bytes: Int64; var artist = "" }
 struct PlayerFolder: Identifiable { let id: URL; let name: String; let songs: [Song] }
 struct PendingDelete { let song: Song; let folder: PlayerFolder }
+/// Every copy now queued or running, added together, for the progress bar.
+struct CopyProgress {
+    var folder = "", name = "", songs = 0, done = 0, bytes: Int64 = 0, total: Int64 = 0
+    var fraction: Double { total > 0 ? min(1, Double(bytes) / Double(total)) : 0 }
+}
 struct Drive: Identifiable, Hashable { let id: String; let name: String; let bytes: Int64 }
 /// An M3U file in Playlists/. entries are card paths such as "05 Pop/Song.flac"; sample is one raw line, for style.
 struct Playlist: Identifiable, Hashable {
@@ -197,6 +202,11 @@ final class Player: ObservableObject {
     @Published var pendingPlaylistDelete: Playlist?
     @Published var message = ""
     @Published var busy = false
+    @Published var copying: CopyProgress?   // nil when no songs are being copied
+    var pendingCopies = 0
+    static let copyQueue = DispatchQueue(label: "yt2flac.copy", qos: .userInitiated)   // one copy at a time
+    private var isScanning = false, scanAgain = false
+    private var watcher: FSEventStreamRef?, watched = ""
     @Published var pendingDelete: [PendingDelete] = []   // waiting for the user to confirm
     @Published var search = ""
     @Published var artist: String?   // chosen in the Artists view
@@ -242,15 +252,21 @@ final class Player: ObservableObject {
     }
     var sendFolder: String? { isMounted && folders.contains { $0.name == sendTo } ? sendTo : nil }
 
+    /// Rereads the card. A call during a scan runs one more afterwards, so an old scan never hides a new song.
     func refresh() {
+        guard !isScanning else { scanAgain = true; return }
+        isScanning = true
         let root = self.root
         DispatchQueue.global(qos: .userInitiated).async {
             let scan = Player.scan(root)
             let lists = scan == nil ? [] : Player.readPlaylists(root)
             let drives = Player.ejectableDrives()
             DispatchQueue.main.async {
+                self.isScanning = false
+                defer { if self.scanAgain { self.scanAgain = false; self.refresh() } }
                 guard self.root == root else { return }
                 self.isMounted = scan != nil
+                self.watch(scan == nil ? "" : root.path)
                 self.folders = scan?.folders ?? []
                 self.playlists = lists
                 self.freeBytes = scan?.free ?? 0
@@ -259,6 +275,20 @@ final class Player: ObservableObject {
                 if !self.drives.contains(where: { $0.id == self.firmwareDrive }) { self.firmwareDrive = self.drives.first?.id ?? "" }
             }
         }
+    }
+
+    /// Rereads the card whenever anything on it changes, Finder copies included. An empty path stops watching.
+    private func watch(_ card: String) {
+        guard card != watched else { return }
+        if let old = watcher { FSEventStreamStop(old); FSEventStreamInvalidate(old); FSEventStreamRelease(old); watcher = nil }
+        watched = card
+        guard !card.isEmpty else { return }
+        let changed: FSEventStreamCallback = { _, _, _, _, _, _ in Player.shared.refresh() }
+        guard let stream = FSEventStreamCreate(nil, changed, nil, [card] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                                               1, FSEventStreamCreateFlags(kFSEventStreamCreateFlagNone)) else { return }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        FSEventStreamStart(stream)
+        watcher = stream
     }
 
     // MARK: reading the card
@@ -311,8 +341,10 @@ final class Player: ObservableObject {
     // MARK: changing the card
 
     /// Copies finished downloads into a folder on the card and puts them at the top of Recently Added.
-    /// Runs off the main thread. Returns a short line for the download row.
-    static func send(_ files: [String], root: URL, folder: String, subfolder: String?) -> String {
+    /// Runs on copyQueue. Returns a short line for the download row. onProgress gets the song, the bytes just
+    /// written and whether that song is now finished.
+    static func send(_ files: [String], root: URL, folder: String, subfolder: String?,
+                     onProgress: (String, Int64, Bool) -> Void = { _, _, _ in }) -> String {
         let fm = FileManager.default
         guard fm.fileExists(atPath: root.path) else { return "Player not plugged in, not copied" }
         var dir = root.appendingPathComponent(folder)
@@ -326,12 +358,15 @@ final class Player: ObservableObject {
         for f in files {
             let src = URL(fileURLWithPath: f)
             let dest = dir.appendingPathComponent(src.lastPathComponent)
+            let part = dir.appendingPathComponent(".copying")   // hidden, so a half-copied song is never listed
             do {
+                try copyBytes(src, to: part) { onProgress(src.lastPathComponent, $0, false) }
                 if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                try fm.copyItem(at: src, to: dest)
+                try fm.moveItem(at: part, to: dest)
                 copied.append(rel + "/" + src.lastPathComponent)
+                onProgress(src.lastPathComponent, 0, true)
             } catch {
-                try? fm.removeItem(at: dest)   // no half-copied song left on the card
+                try? fm.removeItem(at: part)
                 failure = error.localizedDescription
                 break
             }
@@ -341,6 +376,23 @@ final class Player: ObservableObject {
         }
         if let failure { return "Copied \(copied.count) of \(files.count) to the player: \(failure)" }
         return files.count == 1 ? "On the player in \(folder)" : "\(copied.count) tracks on the player in \(folder)"
+    }
+
+    /// Copies in 1 MB steps, reporting each. Skips the Mac's write cache, so progress is what the card really holds.
+    static func copyBytes(_ src: URL, to dest: URL, onBytes: (Int64) -> Void) throws {
+        let input = try FileHandle(forReadingFrom: src)
+        defer { try? input.close() }
+        try Data().write(to: dest)
+        let output = try FileHandle(forWritingTo: dest)
+        defer { try? output.close() }
+        _ = fcntl(output.fileDescriptor, F_NOCACHE, 1)
+        while try autoreleasepool(invoking: {
+            guard let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+            try output.write(contentsOf: chunk)
+            onBytes(Int64(chunk.count))
+            return true
+        }) {}
+        try output.synchronize()
     }
 
     /// Deletes a song and takes it out of every playlist.
@@ -469,7 +521,14 @@ func playerSelfTest() {
     let src = root.appendingPathComponent("a.flac")
     try! Data("x".utf8).write(to: src)
 
-    precondition(Player.send([src.path], root: root, folder: "01 Pop", subfolder: nil) == "On the player in 01 Pop")
+    var sent: Int64 = 0, finished = 0
+    for _ in 0..<2 {   // the second copy replaces the first
+        let note = Player.send([src.path], root: root, folder: "01 Pop", subfolder: nil) { sent += $1; finished += $2 ? 1 : 0 }
+        precondition(note == "On the player in 01 Pop")
+    }
+    precondition(sent == 2 && finished == 2)
+    precondition(try! Data(contentsOf: root.appendingPathComponent("01 Pop/a.flac")) == Data("x".utf8))
+    precondition(!fm.fileExists(atPath: root.appendingPathComponent("01 Pop/.copying").path))
     precondition(try! String(contentsOf: recent, encoding: .utf8) == "#EXTM3U\r\n../01 Pop/a.flac\r\n../01 Pop/old.flac\r\n")
     let scanned = Player.scan(root)!.folders
     precondition(scanned.map(\.name) == ["01 Pop"] && scanned[0].songs.map(\.name) == ["a.flac"])

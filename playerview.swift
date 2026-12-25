@@ -13,6 +13,7 @@ struct PlayerView: View {
             VStack(spacing: 0) {
                 detail.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
+                if let c = player.copying { copyBar(c); Divider() }
                 NowPlayingBar(now: now)
                 Divider()
                 statusBar
@@ -21,11 +22,8 @@ struct PlayerView: View {
         .frame(minWidth: 760, minHeight: 560)
         .toolbar {
             ToolbarItem {
-                Button { player.refresh() } label: { Label("Look Again", systemImage: "arrow.clockwise") }
-            }
-            ToolbarItem {
                 Button { now.stop(); player.cleanAndEjectCard() } label: { Label("Clean and Eject", systemImage: "eject") }
-                    .disabled(!player.isMounted || player.busy)
+                    .disabled(!player.isMounted || player.busy || player.copying != nil)
                     .help("Removes the ._ files macOS leaves on the card, then ejects it")
             }
         }
@@ -130,12 +128,28 @@ struct PlayerView: View {
             playlistDetail(list)
         } else if section == "artists" {
             artistsView
+                .dropDestination(for: URL.self) { urls, _ in askFolder(for: urls); return true }
         } else if section.hasPrefix("folder:"), let f = player.folders.first(where: { "folder:" + $0.name == section }) {
             songList(title: f.name, folders: [f], showBar: false)
                 .dropDestination(for: URL.self) { urls, _ in player.importFiles(urls, into: f.name); return true }
         } else {
             songList(title: "All Songs", folders: player.folders, showBar: true)
+                .dropDestination(for: URL.self) { urls, _ in askFolder(for: urls); return true }
         }
+    }
+
+    /// Which song is being copied, where it is going and how far along the whole batch is.
+    private func copyBar(_ c: CopyProgress) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Copying \(min(c.done + 1, c.songs)) of \(c.songs) to \(c.folder)").font(.headline)
+                Spacer()
+                Text("\(Int(c.fraction * 100))%").font(.headline).monospacedDigit()
+            }
+            ProgressView(value: c.fraction).accessibilityLabel("Copying to the player")
+            Text(c.name.isEmpty ? "Starting..." : c.name).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     private func header(_ title: String, _ subtitle: String, play: (() -> Void)?) -> some View {
@@ -370,6 +384,23 @@ struct PlayerView: View {
         guard let made = player.newPlaylist(named: field.stringValue) else { return }
         // Appended one by one against the file, so each add sees the songs before it.
         for rel in rels { player.add(rel, to: Player.readPlaylists(player.root).first { $0.id == made.id } ?? made) }
+    }
+
+    /// Songs dropped on All Songs or Artists have no folder yet, so ask for one.
+    private func askFolder(for urls: [URL]) {
+        guard urls.contains(where: { Player.cardPath(of: $0, root: player.root) == nil }), !player.folders.isEmpty else { return }
+        DispatchQueue.main.async {   // let the drop finish before the alert takes over
+            let alert = NSAlert()
+            alert.messageText = "Copy to which folder?"
+            let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
+            menu.addItems(withTitles: player.folders.map(\.name))
+            if let usual = player.sendFolder { menu.selectItem(withTitle: usual) }
+            alert.accessoryView = menu
+            alert.addButton(withTitle: "Copy")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn, let folder = menu.titleOfSelectedItem else { return }
+            player.importFiles(urls, into: folder)
+        }
     }
 
     private func chooseCard() {

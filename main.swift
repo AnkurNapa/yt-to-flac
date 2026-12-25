@@ -217,13 +217,10 @@ extension Downloader {
     /// Sends a finished download to the Echo Mini card, if one was chosen when it was added.
     func copyToPlayer(_ job: Job) {
         guard let folder = job.playerFolder, let first = job.saved.first else { return }
-        let files = job.saved, root = Player.shared.root
+        let files = job.saved
         let sub = job.wholePlaylist ? URL(fileURLWithPath: first).deletingLastPathComponent().lastPathComponent : nil
         job.playerNote = "Copying to the player..."
-        DispatchQueue.global(qos: .utility).async {
-            let note = Player.send(files, root: root, folder: folder, subfolder: sub)
-            DispatchQueue.main.async { job.playerNote = note; Player.shared.refresh() }
-        }
+        Player.shared.copy([(sub, files)], into: folder) { job.playerNote = $0.joined(separator: " · ") }
     }
 }
 

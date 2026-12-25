@@ -281,6 +281,35 @@ extension Player {
         return (loose.isEmpty ? [] : [(nil, loose)]) + groups
     }
 
+    /// Queues songs for the card and keeps copying up to date. Each song joins the list as soon as it lands.
+    func copy(_ groups: [(subfolder: String?, files: [String])], into folder: String, finished: @escaping ([String]) -> Void) {
+        let root = self.root
+        let files = groups.flatMap(\.files)
+        var start = copying ?? CopyProgress(folder: folder)
+        start.songs += files.count
+        start.total += files.reduce(0) { $0 + Int64((try? URL(fileURLWithPath: $1).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        copying = start
+        pendingCopies += 1
+        Player.copyQueue.async {
+            let notes = groups.map { group in
+                Player.send(group.files, root: root, folder: folder, subfolder: group.subfolder) { name, added, done in
+                    DispatchQueue.main.async {
+                        self.copying?.folder = folder
+                        self.copying?.name = name
+                        self.copying?.bytes += added
+                        if done { self.copying?.done += 1; self.refresh() }
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.pendingCopies -= 1
+                if self.pendingCopies == 0 { self.copying = nil }
+                finished(notes)
+                self.refresh()
+            }
+        }
+    }
+
     /// Copies songs dropped from the Mac into a folder on the card.
     func importFiles(_ urls: [URL], into folder: String) {
         let root = self.root
@@ -291,17 +320,8 @@ extension Player {
         }
         let groups = Player.dropGroups(fromMac)
         guard !groups.isEmpty else { message = "Nothing to copy: drop music files or folders of music."; return }
-        let count = groups.reduce(0) { $0 + $1.files.count }
-        busy = true
-        message = "Copying \(count) song\(count == 1 ? "" : "s") to \(folder)..."
-        DispatchQueue.global(qos: .userInitiated).async {
-            let notes = groups.map { Player.send($0.files, root: root, folder: folder, subfolder: $0.subfolder) }
-            DispatchQueue.main.async {
-                self.busy = false
-                self.message = notes.joined(separator: " · ")
-                self.refresh()
-            }
-        }
+        section = "folder:" + folder   // show the folder, so the songs are seen arriving
+        copy(groups, into: folder) { self.message = $0.joined(separator: " · ") }
     }
 
     /// Adds songs that are already on the card to a playlist.
