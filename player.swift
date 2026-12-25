@@ -382,8 +382,11 @@ final class Player: ObservableObject {
     static func copyBytes(_ src: URL, to dest: URL, onBytes: (Int64) -> Void) throws {
         let input = try FileHandle(forReadingFrom: src)
         defer { try? input.close() }
-        try Data().write(to: dest)
-        let output = try FileHandle(forWritingTo: dest)
+        // Always a new file: a link planted on the card must not lead the write to a file elsewhere on the Mac.
+        try? FileManager.default.removeItem(at: dest)
+        let fd = open(dest.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? output.close() }
         _ = fcntl(output.fileDescriptor, F_NOCACHE, 1)
         while try autoreleasepool(invoking: {
@@ -521,12 +524,16 @@ func playerSelfTest() {
     let src = root.appendingPathComponent("a.flac")
     try! Data("x".utf8).write(to: src)
 
+    let outside = root.appendingPathComponent("outside.txt")
+    try! Data("keep".utf8).write(to: outside)
+    try! fm.createSymbolicLink(at: root.appendingPathComponent("01 Pop/.copying"), withDestinationURL: outside)
     var sent: Int64 = 0, finished = 0
     for _ in 0..<2 {   // the second copy replaces the first
         let note = Player.send([src.path], root: root, folder: "01 Pop", subfolder: nil) { sent += $1; finished += $2 ? 1 : 0 }
         precondition(note == "On the player in 01 Pop")
     }
     precondition(sent == 2 && finished == 2)
+    precondition(try! Data(contentsOf: outside) == Data("keep".utf8))   // the planted link was not followed
     precondition(try! Data(contentsOf: root.appendingPathComponent("01 Pop/a.flac")) == Data("x".utf8))
     precondition(!fm.fileExists(atPath: root.appendingPathComponent("01 Pop/.copying").path))
     precondition(try! String(contentsOf: recent, encoding: .utf8) == "#EXTM3U\r\n../01 Pop/a.flac\r\n../01 Pop/old.flac\r\n")
